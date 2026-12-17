@@ -23,6 +23,14 @@ const USAGE = `Usage:
     --flow <id>                   Run only one flow id (top-level steps are flow "main")
     --modules <list>              Plugin/module allowlist (comma-separated)
     --disable-modules <list>      Plugin/module denylist (wins over --modules)
+    --matrix <strategy>           smoke | pairwise | full (default: smoke)
+    --states <list>               Comma-separated data states (default: matrix.dataStates)
+    --max-combinations <n>        Hard cap for generated combinations (default: 60)
+    --explore                     Enable module-explorer BFS UI exploration
+    --max-depth <n>               Explorer max depth (default: 2)
+    --max-actions <n>             Explorer max actions (default: 25)
+    --max-time-ms <ms>            Explorer time budget in ms (default: 30000)
+    --allow-destructive           Allow explorer to click destructive elements
     --headed                      Show browser windows
     --record-all                  Keep video for passing cases too
     --update-baselines            Overwrite qa/baselines screenshots with current images
@@ -121,22 +129,37 @@ const RUN_VALUE_FLAGS = new Set([
   "--flow",
   "--modules",
   "--disable-modules",
+  "--matrix",
+  "--states",
+  "--max-combinations",
+  "--max-depth",
+  "--max-actions",
+  "--max-time-ms",
 ]);
 
+const RUN_BOOLEAN_FLAGS = new Set([
+  "--headed",
+  "--record-all",
+  "--update-baselines",
+  "--explore",
+  "--allow-destructive",
+]);
+
+function parseIntegerFlag(flag: string, value: string, min: number): number {
+  if (!/^\d+$/.test(value)) {
+    throw new RunnerConfigError(`Invalid value for ${flag}: "${value}" (expected integer >= ${min})`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    throw new RunnerConfigError(`Invalid value for ${flag}: "${value}" (expected integer >= ${min})`);
+  }
+  return parsed;
+}
+
+type MutableOverrides = { -readonly [K in keyof RunOverrides]: RunOverrides[K] };
+
 async function runCommand(args: readonly string[]): Promise<number> {
-  const overrides: {
-    planPath?: string;
-    target?: string;
-    url?: string;
-    devices?: string;
-    orientation?: string;
-    flow?: string;
-    modules?: string;
-    disableModules?: string;
-    headed?: boolean;
-    recordAll?: boolean;
-    updateBaselines?: boolean;
-  } = {};
+  const overrides: MutableOverrides = {};
   const positional: string[] = [];
 
   const setValue = (flag: string, value: string): boolean => {
@@ -165,6 +188,24 @@ async function runCommand(args: readonly string[]): Promise<number> {
       case "--disable-modules":
         overrides.disableModules = value;
         return true;
+      case "--matrix":
+        overrides.matrix = value;
+        return true;
+      case "--states":
+        overrides.states = value;
+        return true;
+      case "--max-combinations":
+        overrides.maxCombinations = parseIntegerFlag(flag, value, 1);
+        return true;
+      case "--max-depth":
+        overrides.maxDepth = parseIntegerFlag(flag, value, 0);
+        return true;
+      case "--max-actions":
+        overrides.maxActions = parseIntegerFlag(flag, value, 0);
+        return true;
+      case "--max-time-ms":
+        overrides.maxTimeMs = parseIntegerFlag(flag, value, 1);
+        return true;
       default:
         return false;
     }
@@ -179,14 +220,16 @@ async function runCommand(args: readonly string[]): Promise<number> {
     const equals = arg.indexOf("=");
     const flag = equals >= 0 ? arg.slice(0, equals) : arg;
     const inlineValue = equals >= 0 ? arg.slice(equals + 1) : undefined;
-    if (flag === "--headed" || flag === "--record-all" || flag === "--update-baselines") {
+    if (RUN_BOOLEAN_FLAGS.has(flag)) {
       if (inlineValue !== undefined) {
         console.error(`Flag ${flag} does not take a value\n${USAGE}`);
         return EXIT_CONFIG;
       }
       if (flag === "--headed") overrides.headed = true;
       else if (flag === "--record-all") overrides.recordAll = true;
-      else overrides.updateBaselines = true;
+      else if (flag === "--update-baselines") overrides.updateBaselines = true;
+      else if (flag === "--explore") overrides.explore = true;
+      else if (flag === "--allow-destructive") overrides.allowDestructive = true;
       continue;
     }
     if (!RUN_VALUE_FLAGS.has(flag)) {
@@ -217,13 +260,38 @@ async function runCommand(args: readonly string[]): Promise<number> {
   }
 
   const summary = await runPlan(overrides satisfies RunOverrides);
-  console.log(`Run ${summary.runId}: ${summary.passed}/${summary.total} passed, ${summary.failed} failed`);
+  const extra = [
+    summary.skipped ? `${summary.skipped} skipped` : "",
+    summary.notConfigured ? `${summary.notConfigured} not configured` : "",
+  ].filter(Boolean);
+  console.log(
+    `Run ${summary.runId}: ${summary.passed}/${summary.total} passed, ${summary.failed} failed` +
+      (extra.length > 0 ? `, ${extra.join(", ")}` : ""),
+  );
+  if (summary.matrix) {
+    console.log(
+      `Matrix ${summary.matrix.strategy}: total=${summary.matrix.totalRuns} max-combinations=${summary.matrix.maxCombinations}`,
+    );
+  }
   for (const item of summary.cases) {
     if (item.status === "passed") {
       console.log(`PASS ${item.label}${item.video ? ` video=${item.video}` : ""}`);
+    } else if (item.status === "SKIPPED") {
+      console.log(`SKIPPED ${item.label}: ${item.reason ?? "skipped"}`);
+    } else if (item.status === "NOT_CONFIGURED") {
+      console.log(`NOT_CONFIGURED ${item.label}: ${item.reason ?? "data state not described in test-plan.json"}`);
     } else {
       console.log(`FAIL ${item.label}: ${item.error ?? "unknown error"}`);
     }
+  }
+  if (summary.explorer) {
+    const explorer = summary.explorer;
+    console.log(
+      `Explorer: ${explorer.screens.length} screens, ${explorer.elements.length} elements, ` +
+        `${explorer.transitions.length} transitions, ${explorer.skipped.length} skipped` +
+        `${explorer.artifact ? ` artifact=${explorer.artifact}` : ""}` +
+        `${explorer.error ? ` error=${explorer.error}` : ""}`,
+    );
   }
   console.log(`Artifacts: ${summary.artifactRoot}/${summary.runId}`);
   return summary.exitCode;

@@ -13,7 +13,7 @@ import { DEFAULT_LAYOUT_CHECKS, type MockRoute, type TargetLocator } from "../co
 import { LocalArtifactStore, type ArtifactStore } from "../core/artifactStore.js";
 import type { BlockedExternalRequest } from "../plugins/networkGuard.js";
 import { describeLocator, resolveLocator } from "../engine/locatorResolver.js";
-import { getDeviceProfile } from "./devices.js";
+import { getDeviceProfile, type DeviceProfile } from "./devices.js";
 import {
   DeviceDriver,
   type DriverCapabilities,
@@ -26,6 +26,18 @@ import {
   type ReducedMotionCheckOptions,
   type WaitForOptions,
 } from "./types.js";
+
+export interface EnvironmentStatus {
+  readonly engine: string;
+  readonly colorScheme: string;
+  readonly reducedMotion: string;
+  readonly locale: string | null;
+  readonly timezone: string | null;
+  readonly offline: boolean;
+  readonly network: "applied" | "SKIPPED" | "not-requested";
+  readonly cpuThrottle: "applied" | "SKIPPED" | "not-requested";
+  readonly notes: readonly string[];
+}
 
 type BrowserContextOptions = NonNullable<Parameters<Browser["newContext"]>[0]>;
 type BrowserLaunchOptions = NonNullable<Parameters<typeof chromium.launch>[0]>;
@@ -195,6 +207,16 @@ export class PlaywrightDriver extends DeviceDriver {
       if (options.timezone) contextOptions.timezoneId = options.timezone;
 
       this.context = await this.browser.newContext(contextOptions);
+      const storageEntries = options.storageInit ? Object.entries(options.storageInit) : [];
+      if (storageEntries.length > 0) {
+        await this.context.addInitScript((entries: Array<[string, string]>) => {
+          try {
+            for (const [key, value] of entries) localStorage.setItem(key, value);
+          } catch {
+            // Storage may be unavailable for opaque origins.
+          }
+        }, storageEntries);
+      }
       this.page = await this.context.newPage();
       this.page.setDefaultTimeout(15_000);
       this.page.setDefaultNavigationTimeout(30_000);
@@ -208,13 +230,14 @@ export class PlaywrightDriver extends DeviceDriver {
         this.traceStarted = false;
       }
 
-      await this.applyEnvironment(options);
+      const environmentStatus = await this.applyEnvironment(options, profile);
       this.hookMeta = {
         page: this.page,
         context: this.context,
         mockRoutes: [...(options.mockRoutes ?? [])],
         blockedExternal: [] as BlockedExternalRequest[],
         engineLimitations: profile.engineLimitations,
+        environmentStatus,
       };
     } catch (error) {
       await this.markFailure({ error });
@@ -246,32 +269,78 @@ export class PlaywrightDriver extends DeviceDriver {
     });
   }
 
-  private async applyEnvironment(options: DriverLaunchOptions): Promise<void> {
-    if (!this.context || !this.page) return;
-    if (options.network === "offline") {
+  private async applyEnvironment(options: DriverLaunchOptions, profile: DeviceProfile): Promise<EnvironmentStatus> {
+    const notes: string[] = [];
+    const isChromium = profile.browserName === "chromium";
+    let networkStatus: EnvironmentStatus["network"] = "not-requested";
+    let cpuStatus: EnvironmentStatus["cpuThrottle"] = "not-requested";
+    const wantsOffline = options.network === "offline" || options.offline === true || options.dataState === "offline";
+    if (!this.context || !this.page) {
+      return {
+        engine: profile.browserName,
+        colorScheme: options.colorScheme,
+        reducedMotion: options.reducedMotion,
+        locale: options.locale ?? null,
+        timezone: options.timezone ?? null,
+        offline: wantsOffline,
+        network: "SKIPPED",
+        cpuThrottle: "SKIPPED",
+        notes: ["driver context unavailable"],
+      };
+    }
+    if (wantsOffline) {
       await this.context.setOffline(true);
-    } else if (options.network === "slow-3g" && options.deviceClass !== "ios-phone" && options.deviceClass !== "ipad") {
-      try {
-        this.cdp = await this.context.newCDPSession(this.page);
-        await this.cdp.send("Network.enable");
-        await this.cdp.send("Network.emulateNetworkConditions", {
-          offline: false,
-          latency: 400,
-          downloadThroughput: (400 * 1024) / 8,
-          uploadThroughput: (400 * 1024) / 8,
-        });
-      } catch {
-        this.cdp = undefined;
+      networkStatus = "applied";
+    } else if (options.network === "slow-3g") {
+      if (!isChromium) {
+        networkStatus = "SKIPPED";
+        notes.push(`slow-3g network emulation requires Chromium CDP; ${profile.browserName} marked SKIPPED`);
+      } else {
+        try {
+          this.cdp = await this.context.newCDPSession(this.page);
+          await this.cdp.send("Network.enable");
+          await this.cdp.send("Network.emulateNetworkConditions", {
+            offline: false,
+            latency: 400,
+            downloadThroughput: (400 * 1024) / 8,
+            uploadThroughput: (400 * 1024) / 8,
+          });
+          networkStatus = "applied";
+        } catch {
+          networkStatus = "SKIPPED";
+          this.cdp = undefined;
+          notes.push("CDP slow-3g emulation failed; marked SKIPPED");
+        }
       }
+    } else if (options.network === "online") {
+      networkStatus = "applied";
     }
     if (options.cpuThrottle > 1) {
-      try {
-        this.cdp ??= await this.context.newCDPSession(this.page);
-        await this.cdp.send("Emulation.setCPUThrottlingRate", { rate: options.cpuThrottle });
-      } catch {
-        // Non-Chromium engines do not expose CDP CPU throttling; capability note stays in profile.
+      if (!isChromium) {
+        cpuStatus = "SKIPPED";
+        notes.push(`cpuThrottle=${options.cpuThrottle} requires Chromium CDP; ${profile.browserName} marked SKIPPED`);
+      } else {
+        try {
+          this.cdp ??= await this.context.newCDPSession(this.page);
+          await this.cdp.send("Emulation.setCPUThrottlingRate", { rate: options.cpuThrottle });
+          cpuStatus = "applied";
+        } catch {
+          cpuStatus = "SKIPPED";
+          notes.push(`CDP cpuThrottle=${options.cpuThrottle} failed; marked SKIPPED`);
+        }
       }
     }
+    return {
+      engine: profile.browserName,
+      colorScheme: options.colorScheme,
+      reducedMotion: options.reducedMotion,
+      locale: options.locale ?? null,
+      timezone: options.timezone ?? null,
+      offline: wantsOffline,
+      network: networkStatus,
+      cpuThrottle: cpuStatus,
+      notes,
+    };
   }
 
   markFailure(context: DriverFailureContext): void {

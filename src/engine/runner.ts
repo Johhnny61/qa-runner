@@ -2,21 +2,48 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
+  DATA_STATES,
   ORIENTATIONS,
   TARGET_TYPES,
   TestPlanSchema,
   type ColorScheme,
+  type CpuThrottle,
   type DataState,
   type DeviceClass,
+  type NetworkProfile,
   type Orientation,
+  type ReducedMotion,
   type TestPlan,
   type TargetType,
 } from "../contracts/schema.js";
 import { LocalArtifactStore, type ArtifactStore } from "../core/artifactStore.js";
 import { CleanupManager } from "../core/cleanup.js";
+import {
+  createLocalEntitlementGate,
+  type EntitlementGate,
+  type EntitlementUsage,
+} from "../core/entitlement.js";
 import { type QaHookContext, type QaPlugin, type QaPluginHooks } from "../core/pluginRegistry.js";
-import { parseDeviceSelectors, resolveDeviceProfiles, type DeviceProfile } from "../drivers/devices.js";
+import {
+  getDeviceProfile,
+  parseDeviceSelectors,
+  resolveDeviceProfiles,
+  type DeviceProfile,
+} from "../drivers/devices.js";
 import { PlaywrightDriver } from "../drivers/playwrightDriver.js";
+import {
+  DEFAULT_MAX_COMBINATIONS,
+  findDataStateSetup,
+  generateMatrixPlan,
+  MATRIX_STRATEGIES,
+  MatrixCombinationLimitError,
+  mergeMockRoutes,
+  MODULE_MATRIX_ID,
+  type MatrixCombination,
+  type MatrixPlan,
+  type MatrixStrategy,
+} from "../modules/matrix.js";
+import { MODULE_EXPLORER_ID, runExplorer, type ExplorerResult } from "../modules/explorer.js";
 import {
   createPluginRegistry,
   PROBE_CONSOLE_NET_ID,
@@ -39,6 +66,14 @@ export interface RunOverrides {
   readonly headed?: boolean;
   readonly recordAll?: boolean;
   readonly updateBaselines?: boolean;
+  readonly matrix?: string;
+  readonly states?: string;
+  readonly maxCombinations?: number;
+  readonly explore?: boolean;
+  readonly maxDepth?: number;
+  readonly maxActions?: number;
+  readonly maxTimeMs?: number;
+  readonly allowDestructive?: boolean;
   readonly runId?: string;
   readonly cwd?: string;
   readonly artifactRoot?: string;
@@ -51,12 +86,29 @@ export interface RunCaseResult {
   readonly orientation: string;
   readonly colorScheme: ColorScheme;
   readonly dataState: DataState;
-  readonly status: "passed" | "failed";
+  readonly status: "passed" | "failed" | "SKIPPED" | "NOT_CONFIGURED";
   readonly error?: string;
+  readonly reason?: string;
+  readonly reducedMotion?: ReducedMotion;
+  readonly network?: NetworkProfile;
+  readonly cpuThrottle?: CpuThrottle;
+  readonly locale?: string;
+  readonly timezone?: string;
   readonly video?: string;
   readonly failureDir?: string;
   readonly steps: readonly StepResult[];
 }
+
+export interface RunMatrixSummary {
+  readonly strategy: MatrixStrategy;
+  readonly totalRuns: number;
+  readonly maxCombinations: number;
+  readonly skipped: number;
+  readonly notConfigured: number;
+  readonly notes: readonly string[];
+}
+
+export type RunExplorerResult = ExplorerResult & { readonly artifact?: string };
 
 export interface RunSummary {
   readonly runId: string;
@@ -64,7 +116,11 @@ export interface RunSummary {
   readonly total: number;
   readonly passed: number;
   readonly failed: number;
+  readonly skipped?: number;
+  readonly notConfigured?: number;
   readonly cases: readonly RunCaseResult[];
+  readonly matrix?: RunMatrixSummary;
+  readonly explorer?: RunExplorerResult;
   readonly exitCode: 0 | 1;
 }
 
@@ -73,6 +129,25 @@ export class RunnerConfigError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "RunnerConfigError";
+  }
+}
+
+/** Kept as a guard for future subscription tiers: devices and combinations must fit the gate limits. */
+export function enforceEntitlementLimits(gate: EntitlementGate, usage: EntitlementUsage): void {
+  if (usage.devices > gate.limits.maxDevices) {
+    throw new RunnerConfigError(
+      `Entitlement limit exceeded (${gate.tier}): devices ${usage.devices} > maxDevices ${gate.limits.maxDevices}`,
+    );
+  }
+  if (usage.combinations > gate.limits.maxCombinations) {
+    throw new RunnerConfigError(
+      `Entitlement limit exceeded (${gate.tier}): combinations ${usage.combinations} > maxCombinations ${gate.limits.maxCombinations}`,
+    );
+  }
+  if (!gate.allowsUsage(usage)) {
+    throw new RunnerConfigError(
+      `Entitlement limits exceeded (${gate.tier}): devices=${usage.devices}, combinations=${usage.combinations}`,
+    );
   }
 }
 
@@ -153,6 +228,34 @@ function applyOverrides(rawPlan: TestPlan, options: RunOverrides): TestPlan {
   return plan;
 }
 
+function parseMatrixStrategy(value: string | undefined): MatrixStrategy {
+  const strategy = value ?? "smoke";
+  if (!(MATRIX_STRATEGIES as readonly string[]).includes(strategy)) {
+    throw new RunnerConfigError(`Unknown --matrix "${strategy}". Valid: ${MATRIX_STRATEGIES.join(", ")}`);
+  }
+  return strategy as MatrixStrategy;
+}
+
+function parseStatesOption(value: string | undefined): DataState[] | undefined {
+  const items = splitList(value);
+  if (!items) return undefined;
+  const states: DataState[] = [];
+  for (const item of items) {
+    if (!(DATA_STATES as readonly string[]).includes(item)) {
+      throw new RunnerConfigError(`Unknown --states value "${item}". Valid: ${DATA_STATES.join(", ")}`);
+    }
+    if (!states.includes(item as DataState)) states.push(item as DataState);
+  }
+  return states;
+}
+
+function requireIntOption(name: string, value: number, min: number): number {
+  if (!Number.isInteger(value) || value < min) {
+    throw new RunnerConfigError(`Invalid ${name} "${String(value)}": expected an integer >= ${min}`);
+  }
+  return value;
+}
+
 function makeHookContext(
   runId: string,
   cwd: string,
@@ -210,10 +313,35 @@ function checkDiagnostics(
   return undefined;
 }
 
+function legacyCombinations(plan: TestPlan, profiles: readonly DeviceProfile[]): MatrixCombination[] {
+  const colorScheme = plan.matrix.colorScheme[0]!;
+  const reducedMotion = plan.matrix.reducedMotion[0]!;
+  const network = plan.matrix.network[0]!;
+  const cpuThrottle = plan.matrix.cpuThrottle[0]!;
+  const dataState = plan.matrix.dataStates[0]!;
+  const locale = plan.matrix.locale?.[0];
+  const timezone = plan.matrix.timezone?.[0];
+  const setup = findDataStateSetup(plan, dataState);
+  return profiles.map((profile, index) => ({
+    id: `legacy-${index + 1}`,
+    deviceClass: profile.deviceClass,
+    orientation: profile.orientation,
+    orientationRequested: profile.orientation,
+    colorScheme,
+    reducedMotion,
+    network,
+    cpuThrottle,
+    ...(locale !== undefined ? { locale } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
+    dataState,
+    status: "READY" as const,
+    ...(setup.configured ? { dataStateSetup: setup } : {}),
+  }));
+}
+
 /**
- * Minimal Part 2 orchestrator: resolves target lifecycle, devices/aliases and flows,
- * drives Playwright per device+flow using the first matrix values, retains failure artifacts,
- * and always tears down browser, video and target server through CleanupManager.
+ * Orchestrates target lifecycle, devices/aliases, flows, matrix combinations (module-matrix),
+ * Playwright driver runs, optional BFS explorer (module-explorer), plugin hooks and cleanup.
  */
 export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   const cwd = options.cwd ?? process.cwd();
@@ -222,6 +350,13 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   const validated = TestPlanSchema.safeParse(overridden);
   if (!validated.success) throw configErrorFromIssues(planPath, validated.error.issues);
   const plan = validated.data;
+
+  const matrixStrategy = parseMatrixStrategy(options.matrix);
+  const statesOverride = parseStatesOption(options.states);
+  const maxCombinations = requireIntOption("--max-combinations", options.maxCombinations ?? DEFAULT_MAX_COMBINATIONS, 1);
+  const maxDepth = requireIntOption("--max-depth", options.maxDepth ?? 2, 0);
+  const maxActions = requireIntOption("--max-actions", options.maxActions ?? 25, 0);
+  const maxTimeMs = requireIntOption("--max-time-ms", options.maxTimeMs ?? 30_000, 1);
 
   let profiles: DeviceProfile[];
   try {
@@ -241,6 +376,16 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
     });
   } catch (error) {
     throw new RunnerConfigError(errorMessage(error));
+  }
+  const denySet = new Set(disableModules ?? []);
+  if (
+    options.explore === true &&
+    registry.has(MODULE_EXPLORER_ID) &&
+    !denySet.has(MODULE_EXPLORER_ID) &&
+    !selectedPlugins.some((plugin) => plugin.id === MODULE_EXPLORER_ID)
+  ) {
+    const explorer = registry.get(MODULE_EXPLORER_ID);
+    if (explorer) selectedPlugins = [...selectedPlugins, explorer];
   }
 
   const runId = options.runId ?? `run-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
@@ -267,6 +412,36 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
     );
   }
 
+  const gate = createLocalEntitlementGate();
+  const matrixEnabled = selectedPluginIds.has(MODULE_MATRIX_ID);
+  let matrixPlan: MatrixPlan | undefined;
+  let combinations: readonly MatrixCombination[];
+  if (matrixEnabled) {
+    const effectiveMax = Number.isFinite(gate.limits.maxCombinations)
+      ? Math.min(maxCombinations, gate.limits.maxCombinations)
+      : maxCombinations;
+    try {
+      matrixPlan = generateMatrixPlan(plan, {
+        strategy: matrixStrategy,
+        maxCombinations: effectiveMax,
+        ...(statesOverride ? { states: statesOverride } : {}),
+      });
+    } catch (error) {
+      if (error instanceof MatrixCombinationLimitError) throw new RunnerConfigError(error.message);
+      throw new RunnerConfigError(errorMessage(error));
+    }
+    combinations = matrixPlan.combinations;
+    if (matrixPlan.strategy === "full") {
+      console.log(
+        `Matrix full: total runs = ${matrixPlan.totalRuns} (max-combinations=${matrixPlan.maxCombinations})`,
+      );
+    }
+  } else {
+    combinations = legacyCombinations(plan, profiles);
+  }
+  const deviceCount = new Set(combinations.map((combo) => combo.deviceClass)).size || profiles.length;
+  enforceEntitlementLimits(gate, { devices: deviceCount, combinations: combinations.length });
+
   const cleanup = new CleanupManager();
   cleanup.install();
   const abortController = new AbortController();
@@ -279,13 +454,7 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   let networkPolicy: NetworkPolicy = { allowHosts: [], blockExternal: true };
 
   const cases: RunCaseResult[] = [];
-  const colorScheme = plan.matrix.colorScheme[0]!;
-  const reducedMotion = plan.matrix.reducedMotion[0]!;
-  const network = plan.matrix.network[0]!;
-  const cpuThrottle = plan.matrix.cpuThrottle[0]!;
-  const dataState = plan.matrix.dataStates[0]!;
-  const locale = plan.matrix.locale?.[0];
-  const timezone = plan.matrix.timezone?.[0];
+  let explorerReport: RunExplorerResult | undefined;
 
   try {
     adapter = createTargetAdapter(plan.target.type);
@@ -303,12 +472,42 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
       baselineStore,
       updateBaselines,
       selectedPlugins: [...selectedPluginIds],
+      ...(matrixPlan
+        ? { matrix: { strategy: matrixPlan.strategy, totalRuns: matrixPlan.totalRuns, maxCombinations: matrixPlan.maxCombinations } }
+        : {}),
     };
     await invokeHook(selectedPlugins, "onBeforeRun", makeHookContext(runId, cwd, runMeta, plan));
 
-    for (const profile of profiles) {
+    for (const combo of combinations) {
+      const profile = getDeviceProfile(combo.deviceClass, combo.orientation);
       for (const flow of flows) {
-        const label = buildArtifactLabel(profile, colorScheme, dataState, flow.id);
+        const baseLabel = buildArtifactLabel(profile, combo.colorScheme, combo.dataState, flow.id);
+        const label = matrixPlan ? `${baseLabel}__${combo.id}` : baseLabel;
+        const comboExtras = {
+          reducedMotion: combo.reducedMotion,
+          network: combo.network,
+          cpuThrottle: combo.cpuThrottle,
+          ...(combo.locale !== undefined ? { locale: combo.locale } : {}),
+          ...(combo.timezone !== undefined ? { timezone: combo.timezone } : {}),
+        };
+
+        if (combo.status !== "READY") {
+          cases.push({
+            label,
+            flowId: flow.id,
+            deviceClass: profile.deviceClass,
+            orientation: profile.orientation,
+            colorScheme: combo.colorScheme,
+            dataState: combo.dataState,
+            status: combo.status,
+            reason: combo.statusReason ?? `Matrix combination status ${combo.status}`,
+            steps: [],
+            ...comboExtras,
+          });
+          continue;
+        }
+
+        const mergedRoutes = mergeMockRoutes(plan.target.mockRoutes, combo.dataStateSetup?.mockRoutes);
         const driver = new PlaywrightDriver({
           runId,
           artifactStore: artifacts,
@@ -335,30 +534,36 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
             baseUrl: prepared.baseUrl,
             deviceClass: profile.deviceClass,
             orientation: profile.orientation,
-            colorScheme,
-            reducedMotion,
-            network,
-            cpuThrottle,
-            ...(locale !== undefined ? { locale } : {}),
-            ...(timezone !== undefined ? { timezone } : {}),
+            colorScheme: combo.colorScheme,
+            reducedMotion: combo.reducedMotion,
+            network: combo.network,
+            cpuThrottle: combo.cpuThrottle,
+            ...(combo.locale !== undefined ? { locale: combo.locale } : {}),
+            ...(combo.timezone !== undefined ? { timezone: combo.timezone } : {}),
             ...(plan.target.rootSelector !== undefined ? { rootSelector: plan.target.rootSelector } : {}),
-            mockRoutes: plan.target.mockRoutes,
+            mockRoutes: mergedRoutes,
+            dataState: combo.dataState,
+            ...(combo.dataStateSetup?.offline ? { offline: true } : {}),
+            ...(combo.dataStateSetup?.localStorage ? { storageInit: combo.dataStateSetup.localStorage } : {}),
           });
 
           const hookMeta = driver.getHookMeta();
           hookMeta.networkPolicy = networkPolicy;
-          hookMeta.mockRoutes = plan.target.mockRoutes;
+          hookMeta.mockRoutes = mergedRoutes;
           hookMeta.blockedExternal ??= [];
           hookMeta.artifacts = artifacts;
           hookMeta.baselineStore = baselineStore;
           hookMeta.artifactPrefix = `${runId}/${label}`;
           hookMeta.deviceClass = profile.deviceClass;
           hookMeta.orientation = profile.orientation;
-          hookMeta.colorScheme = colorScheme;
-          hookMeta.dataState = dataState;
-          hookMeta.reducedMotion = reducedMotion;
-          hookMeta.network = network;
-          hookMeta.cpuThrottle = cpuThrottle;
+          hookMeta.colorScheme = combo.colorScheme;
+          hookMeta.dataState = combo.dataState;
+          hookMeta.reducedMotion = combo.reducedMotion;
+          hookMeta.network = combo.network;
+          hookMeta.cpuThrottle = combo.cpuThrottle;
+          hookMeta.matrixCombination = combo;
+          if (combo.locale !== undefined) hookMeta.locale = combo.locale;
+          if (combo.timezone !== undefined) hookMeta.timezone = combo.timezone;
           hookMeta.flowId = flow.id;
           hookMeta.hasTouch = profile.hasTouch;
           hookMeta.isMobile = profile.isMobile;
@@ -434,19 +639,140 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
           flowId: flow.id,
           deviceClass: profile.deviceClass,
           orientation: profile.orientation,
-          colorScheme,
-          dataState,
+          colorScheme: combo.colorScheme,
+          dataState: combo.dataState,
           status: passed ? "passed" : "failed",
-          ...(!passed ? { error: errorMessage(failure), failureDir: keys.failureDir } : {}),
+          ...(!passed ? { error: errorMessage(failure), reason: errorMessage(failure), failureDir: keys.failureDir } : {}),
           ...(passed && options.recordAll ? { video: keys.video } : !passed ? { video: keys.video } : {}),
           steps: stepResults,
+          ...comboExtras,
         });
+      }
+    }
+
+    if (selectedPluginIds.has(MODULE_EXPLORER_ID)) {
+      const exploreBaseUrl = prepared.baseUrl;
+      const exploreProfile =
+        profiles[0] ?? getDeviceProfile(combinations[0]?.deviceClass ?? "desktop", combinations[0]?.orientation ?? "landscape");
+      const exploreColorScheme = plan.matrix.colorScheme[0] ?? "light";
+      const exploreReducedMotion = plan.matrix.reducedMotion[0] ?? "no-preference";
+      const exploreLocale = plan.matrix.locale?.[0];
+      const exploreTimezone = plan.matrix.timezone?.[0];
+      const exploreLabel = `explorer__${exploreProfile.deviceClass}__${exploreProfile.orientation}__${exploreColorScheme}__default__explore`;
+      const driver = new PlaywrightDriver({
+        runId,
+        artifactStore: artifacts,
+        artifactLabel: exploreLabel,
+        artifactPrefix: runId,
+        recordAll: false,
+        headed: options.headed ?? false,
+        minTapTargetPx: plan.globalChecks.minTapTargetPx,
+      });
+      const unregisterExplorer = cleanup.register(`driver-${exploreLabel}`, async () => {
+        await driver.close();
+      });
+      try {
+        await driver.launch({
+          baseUrl: prepared.baseUrl,
+          deviceClass: exploreProfile.deviceClass,
+          orientation: exploreProfile.orientation,
+          colorScheme: exploreColorScheme,
+          reducedMotion: exploreReducedMotion,
+          network: "online",
+          cpuThrottle: 1,
+          ...(exploreLocale !== undefined ? { locale: exploreLocale } : {}),
+          ...(exploreTimezone !== undefined ? { timezone: exploreTimezone } : {}),
+          ...(plan.target.rootSelector !== undefined ? { rootSelector: plan.target.rootSelector } : {}),
+          mockRoutes: plan.target.mockRoutes,
+        });
+        const hookMeta = driver.getHookMeta();
+        hookMeta.networkPolicy = networkPolicy;
+        hookMeta.mockRoutes = plan.target.mockRoutes;
+        hookMeta.blockedExternal ??= [];
+        hookMeta.artifacts = artifacts;
+        hookMeta.baselineStore = baselineStore;
+        hookMeta.artifactPrefix = `${runId}/${exploreLabel}`;
+        hookMeta.deviceClass = exploreProfile.deviceClass;
+        hookMeta.orientation = exploreProfile.orientation;
+        hookMeta.colorScheme = exploreColorScheme;
+        hookMeta.dataState = "default";
+        hookMeta.reducedMotion = exploreReducedMotion;
+        hookMeta.network = "online";
+        hookMeta.flowId = "explore";
+        hookMeta.hasTouch = exploreProfile.hasTouch;
+        hookMeta.isMobile = exploreProfile.isMobile;
+        hookMeta.updateBaselines = updateBaselines;
+        hookMeta.selectedPlugins = [...selectedPluginIds];
+        if (plan.target.rootSelector !== undefined) hookMeta.rootSelector = plan.target.rootSelector;
+        await invokeHook(selectedPlugins, "onContextCreate", makeHookContext(runId, cwd, hookMeta, plan));
+        const result = await runExplorer(driver.getPage(), {
+          baseUrl: exploreBaseUrl,
+          maxDepth,
+          maxActions,
+          maxTimeMs,
+          allowDestructive: options.allowDestructive ?? false,
+          resetContext: async () => {
+            await driver.goto(exploreBaseUrl);
+          },
+        });
+        let artifact: string | undefined;
+        try {
+          artifact = await artifacts.save(
+            artifacts.getRelativeKey(runId, exploreLabel, "explorer.json"),
+            JSON.stringify(result, null, 2),
+          );
+        } catch (saveError) {
+          console.error(`Could not save explorer.json: ${errorMessage(saveError)}`);
+        }
+        explorerReport = { ...result, ...(artifact !== undefined ? { artifact } : {}) };
+      } catch (error) {
+        explorerReport = {
+          startUrl: prepared.baseUrl,
+          screens: [],
+          elements: [],
+          transitions: [],
+          skipped: [],
+          stats: {
+            screens: 0,
+            transitions: 0,
+            actions: 0,
+            skipped: 0,
+            durationMs: 0,
+            truncated: { depth: false, actions: false, time: false },
+          },
+          limits: { maxDepth, maxActions, maxTimeMs },
+          error: errorMessage(error),
+        };
+      } finally {
+        await driver.close();
+        unregisterExplorer();
       }
     }
 
     const reportMeta: Record<string, unknown> = {
       cases: cases.length,
       passed: cases.filter((item) => item.status === "passed").length,
+      ...(matrixPlan
+        ? {
+            matrix: {
+              strategy: matrixPlan.strategy,
+              totalRuns: matrixPlan.totalRuns,
+              maxCombinations: matrixPlan.maxCombinations,
+              skipped: matrixPlan.skipped,
+              notConfigured: matrixPlan.notConfigured,
+            },
+          }
+        : {}),
+      ...(explorerReport
+        ? {
+            explorer: {
+              screens: explorerReport.screens.length,
+              transitions: explorerReport.transitions.length,
+              skipped: explorerReport.skipped.length,
+              artifact: explorerReport.artifact ?? null,
+            },
+          }
+        : {}),
     };
     await invokeHook(selectedPlugins, "onReport", makeHookContext(runId, cwd, reportMeta, plan));
   } finally {
@@ -460,13 +786,31 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   }
 
   const passedCount = cases.filter((item) => item.status === "passed").length;
+  const failedCount = cases.filter((item) => item.status === "failed").length;
+  const skippedCount = cases.filter((item) => item.status === "SKIPPED").length;
+  const notConfiguredCount = cases.filter((item) => item.status === "NOT_CONFIGURED").length;
   return {
     runId,
     artifactRoot,
     total: cases.length,
     passed: passedCount,
-    failed: cases.length - passedCount,
+    failed: failedCount,
+    ...(skippedCount > 0 ? { skipped: skippedCount } : {}),
+    ...(notConfiguredCount > 0 ? { notConfigured: notConfiguredCount } : {}),
+    ...(matrixPlan
+      ? {
+          matrix: {
+            strategy: matrixPlan.strategy,
+            totalRuns: matrixPlan.totalRuns,
+            maxCombinations: matrixPlan.maxCombinations,
+            skipped: matrixPlan.skipped,
+            notConfigured: matrixPlan.notConfigured,
+            notes: matrixPlan.notes,
+          },
+        }
+      : {}),
+    ...(explorerReport ? { explorer: explorerReport } : {}),
     cases,
-    exitCode: passedCount === cases.length ? 0 : 1,
+    exitCode: failedCount === 0 ? 0 : 1,
   };
 }

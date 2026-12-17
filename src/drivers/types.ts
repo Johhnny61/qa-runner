@@ -2,6 +2,7 @@
 import type {
   ColorScheme,
   CpuThrottle,
+  DataState,
   DeviceClass,
   LayoutCheck,
   MockRoute,
@@ -35,6 +36,12 @@ export interface DriverLaunchOptions {
   readonly timezone?: string;
   readonly rootSelector?: string;
   readonly mockRoutes?: readonly MockRoute[];
+  /** Data state being exercised (offline forces context offline even when network factor differs). */
+  readonly dataState?: DataState;
+  /** Force context offline (used by dataState=offline setup). */
+  readonly offline?: boolean;
+  /** localStorage entries injected before page scripts run (data state setup). */
+  readonly storageInit?: Readonly<Record<string, string>>;
 }
 
 export interface WaitForOptions {
