@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeJsonSchema } from "./contracts/exportJsonSchema.js";
 import { TestPlanSchema } from "./contracts/schema.js";
-import { RunnerConfigError, runPlan, type RunOverrides } from "./engine/runner.js";
+import { DEFAULT_ARTIFACT_ROOT, RunnerConfigError, runPlan, type RunOverrides } from "./engine/runner.js";
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
@@ -34,7 +35,11 @@ const USAGE = `Usage:
     --headed                      Show browser windows
     --record-all                  Keep video for passing cases too
     --update-baselines            Overwrite qa/baselines screenshots with current images
-  qa report ...                   Not connected yet (later parts)`;
+  qa report [options]             Print the latest report.html path and open it in the OS browser
+    --path <file>                 Open a specific report.html (default: qa/.runs/latest/report.html)
+    --run <runId>                 Open qa/.runs/<runId>/report.html
+    --root <dir>                  Artifacts root for lookup (default: qa/.runs)
+    --no-open                     Only print the report path (do not launch a browser)`;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -115,9 +120,121 @@ async function exportSchema(args: readonly string[]): Promise<number> {
   return EXIT_OK;
 }
 
-function notConnected(command: "run" | "report"): number {
-  console.error(`qa ${command}: not connected yet; this command will be available in later parts.`);
-  return EXIT_CONFIG;
+/** Best-effort OS browser launch; never throws, resolves false on any failure. */
+function tryOpenInBrowser(filePath: string): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    let command: string;
+    let args: string[];
+    if (process.platform === "darwin") {
+      command = "open";
+      args = [filePath];
+    } else if (process.platform === "win32") {
+      command = "cmd";
+      args = ["/c", "start", "", filePath];
+    } else {
+      command = "xdg-open";
+      args = [filePath];
+    }
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      try {
+        child?.unref();
+      } catch {
+        // Child may already be gone.
+      }
+      resolvePromise(ok);
+    };
+    timer = setTimeout(() => finish(true), 2000);
+    try {
+      child = spawn(command, args, {
+        stdio: "ignore",
+        detached: process.platform !== "win32",
+      });
+      child.once("error", () => finish(false));
+      child.once("exit", (code) => finish(code === 0));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function reportCommand(args: readonly string[]): Promise<number> {
+  let rootDir: string | undefined;
+  let pathArg: string | undefined;
+  let runId: string | undefined;
+  let noOpen = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--no-open") {
+      noOpen = true;
+      continue;
+    }
+    if (arg === "--path" || arg === "--run" || arg === "--root") {
+      const value = args[index + 1];
+      if (!value) {
+        console.error(`Option ${arg} requires a value\n${USAGE}`);
+        return EXIT_CONFIG;
+      }
+      if (arg === "--path") pathArg = value;
+      else if (arg === "--run") runId = value;
+      else rootDir = value;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--path=") || arg.startsWith("--run=") || arg.startsWith("--root=")) {
+      const equals = arg.indexOf("=");
+      const flag = arg.slice(0, equals);
+      const value = arg.slice(equals + 1);
+      if (!value) {
+        console.error(`Option ${flag} requires a value\n${USAGE}`);
+        return EXIT_CONFIG;
+      }
+      if (flag === "--path") pathArg = value;
+      else if (flag === "--run") runId = value;
+      else rootDir = value;
+      continue;
+    }
+    console.error(`Unknown option: ${arg}\n${USAGE}`);
+    return EXIT_CONFIG;
+  }
+
+  const cwd = process.cwd();
+  const defaultRoot = resolve(cwd, DEFAULT_ARTIFACT_ROOT);
+  let reportPath: string;
+  if (pathArg) {
+    reportPath = resolve(cwd, pathArg);
+  } else if (runId) {
+    const root = resolve(cwd, rootDir ?? DEFAULT_ARTIFACT_ROOT);
+    reportPath = resolve(root, runId, "report.html");
+  } else {
+    const root = resolve(cwd, rootDir ?? DEFAULT_ARTIFACT_ROOT);
+    reportPath = resolve(root, "latest", "report.html");
+  }
+  if (!existsSync(reportPath) && !pathArg && !runId && rootDir === undefined) {
+    const legacy = resolve(cwd, ".runs", "latest", "report.html");
+    if (existsSync(legacy)) reportPath = legacy;
+  }
+  if (!existsSync(reportPath)) {
+    console.error(
+      `Config error: report not found: ${displayPath(reportPath)} (expected ${displayPath(resolve(defaultRoot, "latest", "report.html"))}). Run "qa run" first.`,
+    );
+    return EXIT_CONFIG;
+  }
+
+  console.log(`Report: ${displayPath(reportPath)}`);
+  if (noOpen) return EXIT_OK;
+  const opened = await tryOpenInBrowser(reportPath);
+  if (opened) {
+    console.log(`Opened report.html in the default browser: ${displayPath(reportPath)}`);
+  } else {
+    console.log(`Could not open a browser automatically. Open this file manually: ${reportPath}`);
+  }
+  return EXIT_OK;
 }
 
 const RUN_VALUE_FLAGS = new Set([
@@ -294,6 +411,13 @@ async function runCommand(args: readonly string[]): Promise<number> {
     );
   }
   console.log(`Artifacts: ${summary.artifactRoot}/${summary.runId}`);
+  const reportModules = summary.report?.modules ?? [];
+  if (reportModules.some((module) => module.id === "reporter-html" && module.enabled)) {
+    console.log(`Report: ${summary.report!.artifactRoot}/latest/report.html`);
+  }
+  if (reportModules.some((module) => module.id === "reporter-json" && module.enabled)) {
+    console.log(`Report JSON: ${summary.report!.artifactRoot}/latest/report.json`);
+  }
   return summary.exitCode;
 }
 
@@ -308,7 +432,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       case "run":
         return await runCommand(args);
       case "report":
-        return notConnected("report");
+        return await reportCommand(args);
       case "-h":
       case "--help":
         console.log(USAGE);

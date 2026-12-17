@@ -31,6 +31,7 @@ import {
   type DeviceProfile,
 } from "../drivers/devices.js";
 import { PlaywrightDriver } from "../drivers/playwrightDriver.js";
+import type { DriverDiagnostics } from "../drivers/types.js";
 import {
   DEFAULT_MAX_COMBINATIONS,
   findDataStateSetup,
@@ -50,9 +51,21 @@ import {
   PROBE_LAYOUT_ID,
   runLayoutProbe,
 } from "../plugins/index.js";
+import type { BlockedExternalRequest } from "../plugins/networkGuard.js";
+import {
+  buildQaReport,
+  REPORTER_CLOUD_ID,
+  REPORTER_HTML_ID,
+  REPORTER_JSON_ID,
+  toRelativeArtifactRoot,
+  validateReportStructure,
+  type QaReport,
+} from "../reporters/index.js";
 import { createTargetAdapter } from "../targets/index.js";
 import type { NetworkPolicy, PreparedTarget } from "../targets/types.js";
 import { ActionRunner, type StepResult } from "./actionRunner.js";
+
+export const DEFAULT_ARTIFACT_ROOT = "qa/.runs";
 
 export interface RunOverrides {
   readonly planPath?: string;
@@ -97,6 +110,8 @@ export interface RunCaseResult {
   readonly video?: string;
   readonly failureDir?: string;
   readonly steps: readonly StepResult[];
+  readonly diagnostics?: DriverDiagnostics;
+  readonly blockedExternal?: readonly BlockedExternalRequest[];
 }
 
 export interface RunMatrixSummary {
@@ -121,6 +136,7 @@ export interface RunSummary {
   readonly cases: readonly RunCaseResult[];
   readonly matrix?: RunMatrixSummary;
   readonly explorer?: RunExplorerResult;
+  readonly report?: QaReport;
   readonly exitCode: 0 | 1;
 }
 
@@ -344,6 +360,8 @@ function legacyCombinations(plan: TestPlan, profiles: readonly DeviceProfile[]):
  * Playwright driver runs, optional BFS explorer (module-explorer), plugin hooks and cleanup.
  */
 export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
   const cwd = options.cwd ?? process.cwd();
   const { plan: rawPlan, path: planPath } = await loadPlan(cwd, options.planPath);
   const overridden = applyOverrides(rawPlan, options);
@@ -387,9 +405,25 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
     const explorer = registry.get(MODULE_EXPLORER_ID);
     if (explorer) selectedPlugins = [...selectedPlugins, explorer];
   }
+  // Reporters are output plugins: keep the default-enabled ones active even when --modules
+  // allowlists only functional modules, unless the user explicitly disables them.
+  const defaultReporterIds: readonly string[] = [REPORTER_JSON_ID, REPORTER_HTML_ID];
+  for (const reporterId of defaultReporterIds) {
+    if (denySet.has(reporterId)) continue;
+    if (selectedPlugins.some((plugin) => plugin.id === reporterId)) continue;
+    const reporter = registry.get(reporterId);
+    if (reporter) selectedPlugins = [...selectedPlugins, reporter];
+  }
+  // Allow enabling the cloud stub through --modules reporter-cloud (it stays disabled by default).
+  if ((modules ?? []).includes(REPORTER_CLOUD_ID) && !denySet.has(REPORTER_CLOUD_ID)) {
+    if (!selectedPlugins.some((plugin) => plugin.id === REPORTER_CLOUD_ID)) {
+      const cloud = registry.get(REPORTER_CLOUD_ID);
+      if (cloud) selectedPlugins = [...selectedPlugins, cloud];
+    }
+  }
 
   const runId = options.runId ?? `run-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
-  const artifactRoot = resolve(cwd, options.artifactRoot ?? ".runs");
+  const artifactRoot = resolve(cwd, options.artifactRoot ?? DEFAULT_ARTIFACT_ROOT);
   const artifacts: ArtifactStore = new LocalArtifactStore(artifactRoot);
   const baselineStore: ArtifactStore = new LocalArtifactStore(cwd);
   const selectedPluginIds = new Set(selectedPlugins.map((plugin) => plugin.id));
@@ -455,6 +489,7 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
 
   const cases: RunCaseResult[] = [];
   let explorerReport: RunExplorerResult | undefined;
+  let lastReport: QaReport | undefined;
 
   try {
     adapter = createTargetAdapter(plan.target.type);
@@ -528,6 +563,8 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
         let stepResults: readonly StepResult[] = [];
         let failure: unknown;
         let passed = false;
+        let hookMetaRef: Record<string, unknown> | undefined;
+        let diagnostics: DriverDiagnostics | undefined;
 
         try {
           await driver.launch({
@@ -548,6 +585,7 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
           });
 
           const hookMeta = driver.getHookMeta();
+          hookMetaRef = hookMeta;
           hookMeta.networkPolicy = networkPolicy;
           hookMeta.mockRoutes = mergedRoutes;
           hookMeta.blockedExternal ??= [];
@@ -629,11 +667,20 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
           passed = false;
           await driver.markFailure({ error, stepLog: stepResults.map((step) => `${step.index + 1}. ${step.action}`) });
         } finally {
+          if (hookMetaRef) {
+            try {
+              diagnostics = await driver.getDiagnostics();
+            } catch {
+              diagnostics = undefined;
+            }
+          }
           await driver.close();
           unregisterDriver();
         }
 
         const keys = driver.getArtifactKeys();
+        const blockedRaw = hookMetaRef?.blockedExternal;
+        const blockedExternal = Array.isArray(blockedRaw) ? (blockedRaw as BlockedExternalRequest[]) : [];
         cases.push({
           label,
           flowId: flow.id,
@@ -645,6 +692,8 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
           ...(!passed ? { error: errorMessage(failure), reason: errorMessage(failure), failureDir: keys.failureDir } : {}),
           ...(passed && options.recordAll ? { video: keys.video } : !passed ? { video: keys.video } : {}),
           steps: stepResults,
+          ...(diagnostics !== undefined ? { diagnostics } : {}),
+          ...(blockedExternal.length > 0 ? { blockedExternal: [...blockedExternal] } : {}),
           ...comboExtras,
         });
       }
@@ -749,9 +798,51 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
       }
     }
 
+    const relativeArtifactRoot = toRelativeArtifactRoot(cwd, artifactRoot);
+    const report = await buildQaReport({
+      cwd,
+      artifactRoot: relativeArtifactRoot,
+      ...(process.env.QA_PROJECT_ID?.trim() ? { projectId: process.env.QA_PROJECT_ID.trim() } : {}),
+      runId,
+      startedAt,
+      durationMs: Date.now() - startedAtMs,
+      target: { type: plan.target.type, baseUrl: prepared.baseUrl },
+      cases,
+      ...(explorerReport !== undefined ? { explorer: explorerReport } : {}),
+      ...(matrixPlan
+        ? {
+            matrixSummary: {
+              strategy: matrixPlan.strategy,
+              totalRuns: matrixPlan.totalRuns,
+              maxCombinations: matrixPlan.maxCombinations,
+              skipped: matrixPlan.skipped,
+              notConfigured: matrixPlan.notConfigured,
+              notes: matrixPlan.notes,
+            },
+          }
+        : {}),
+      plugins: registry.list().map((plugin) => ({
+        id: plugin.id,
+        name: plugin.name,
+        kind: plugin.kind,
+        defaultEnabled: plugin.defaultEnabled,
+      })),
+      selectedPluginIds: selectedPlugins.map((plugin) => plugin.id),
+      ...(disableModules ? { disabledModules: disableModules } : {}),
+      ...(modules ? { allowedModules: modules } : {}),
+      artifacts,
+    });
+    const reportErrors = validateReportStructure(report);
+    if (reportErrors.length > 0) {
+      console.error(`Report structure warnings: ${reportErrors.slice(0, 5).join("; ")}`);
+    }
+    lastReport = report;
     const reportMeta: Record<string, unknown> = {
       cases: cases.length,
       passed: cases.filter((item) => item.status === "passed").length,
+      artifacts,
+      report,
+      reportArtifactRoot: relativeArtifactRoot,
       ...(matrixPlan
         ? {
             matrix: {
@@ -810,6 +901,7 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
         }
       : {}),
     ...(explorerReport ? { explorer: explorerReport } : {}),
+    ...(lastReport !== undefined ? { report: lastReport } : {}),
     cases,
     exitCode: failedCount === 0 ? 0 : 1,
   };
