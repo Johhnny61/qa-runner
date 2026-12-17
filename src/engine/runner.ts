@@ -14,10 +14,15 @@ import {
 } from "../contracts/schema.js";
 import { LocalArtifactStore, type ArtifactStore } from "../core/artifactStore.js";
 import { CleanupManager } from "../core/cleanup.js";
-import { PluginRegistry, type QaHookContext, type QaPlugin, type QaPluginHooks } from "../core/pluginRegistry.js";
+import { type QaHookContext, type QaPlugin, type QaPluginHooks } from "../core/pluginRegistry.js";
 import { parseDeviceSelectors, resolveDeviceProfiles, type DeviceProfile } from "../drivers/devices.js";
 import { PlaywrightDriver } from "../drivers/playwrightDriver.js";
-import { networkGuardPlugin } from "../plugins/networkGuard.js";
+import {
+  createPluginRegistry,
+  PROBE_CONSOLE_NET_ID,
+  PROBE_LAYOUT_ID,
+  runLayoutProbe,
+} from "../plugins/index.js";
 import { createTargetAdapter } from "../targets/index.js";
 import type { NetworkPolicy, PreparedTarget } from "../targets/types.js";
 import { ActionRunner, type StepResult } from "./actionRunner.js";
@@ -33,6 +38,7 @@ export interface RunOverrides {
   readonly disableModules?: string;
   readonly headed?: boolean;
   readonly recordAll?: boolean;
+  readonly updateBaselines?: boolean;
   readonly runId?: string;
   readonly cwd?: string;
   readonly artifactRoot?: string;
@@ -179,21 +185,24 @@ async function invokeHook(
 function checkDiagnostics(
   plan: TestPlan,
   diagnostics: Awaited<ReturnType<PlaywrightDriver["getDiagnostics"]>>,
+  options: { skipConsoleNet?: boolean } = {},
 ): string | undefined {
   const checks = plan.globalChecks;
-  if (checks.consoleErrors) {
-    const patterns = plan.ignoreConsolePatterns.map((pattern) => new RegExp(pattern));
-    const remaining = diagnostics.consoleErrors.filter(
-      (message) => !patterns.some((pattern) => pattern.test(message)),
-    );
-    if (remaining.length > 0) return `Console errors (${remaining.length}): ${remaining.slice(0, 3).join(" | ")}`;
-  }
-  if (checks.pageErrors && diagnostics.pageErrors.length > 0) {
-    return `Page errors (${diagnostics.pageErrors.length}): ${diagnostics.pageErrors[0]}`;
-  }
-  if (checks.failedRequests && diagnostics.failedRequests.length > 0) {
-    const first = diagnostics.failedRequests[0]!;
-    return `Failed requests (${diagnostics.failedRequests.length}): ${first.method} ${first.url} (${first.failure ?? "unknown"})`;
+  if (!options.skipConsoleNet) {
+    if (checks.consoleErrors) {
+      const patterns = plan.ignoreConsolePatterns.map((pattern) => new RegExp(pattern));
+      const remaining = diagnostics.consoleErrors.filter(
+        (message) => !patterns.some((pattern) => pattern.test(message)),
+      );
+      if (remaining.length > 0) return `Console errors (${remaining.length}): ${remaining.slice(0, 3).join(" | ")}`;
+    }
+    if (checks.pageErrors && diagnostics.pageErrors.length > 0) {
+      return `Page errors (${diagnostics.pageErrors.length}): ${diagnostics.pageErrors[0]}`;
+    }
+    if (checks.failedRequests && diagnostics.failedRequests.length > 0) {
+      const first = diagnostics.failedRequests[0]!;
+      return `Failed requests (${diagnostics.failedRequests.length}): ${first.method} ${first.url} (${first.failure ?? "unknown"})`;
+    }
   }
   if (checks.brokenImages && diagnostics.brokenImages.length > 0) {
     return `Broken images (${diagnostics.brokenImages.length}): ${diagnostics.brokenImages.slice(0, 3).join(", ")}`;
@@ -221,7 +230,7 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
     throw new RunnerConfigError(errorMessage(error));
   }
 
-  const registry = new PluginRegistry().register(networkGuardPlugin);
+  const registry = createPluginRegistry();
   const modules = splitList(options.modules);
   const disableModules = splitList(options.disableModules);
   let selectedPlugins: QaPlugin[];
@@ -237,6 +246,9 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   const runId = options.runId ?? `run-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
   const artifactRoot = resolve(cwd, options.artifactRoot ?? ".runs");
   const artifacts: ArtifactStore = new LocalArtifactStore(artifactRoot);
+  const baselineStore: ArtifactStore = new LocalArtifactStore(cwd);
+  const selectedPluginIds = new Set(selectedPlugins.map((plugin) => plugin.id));
+  const updateBaselines = options.updateBaselines ?? false;
 
   interface FlowEntry {
     readonly id: string;
@@ -288,6 +300,9 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
       baseUrl: prepared.baseUrl,
       networkPolicy,
       artifacts,
+      baselineStore,
+      updateBaselines,
+      selectedPlugins: [...selectedPluginIds],
     };
     await invokeHook(selectedPlugins, "onBeforeRun", makeHookContext(runId, cwd, runMeta, plan));
 
@@ -334,6 +349,22 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
           hookMeta.networkPolicy = networkPolicy;
           hookMeta.mockRoutes = plan.target.mockRoutes;
           hookMeta.blockedExternal ??= [];
+          hookMeta.artifacts = artifacts;
+          hookMeta.baselineStore = baselineStore;
+          hookMeta.artifactPrefix = `${runId}/${label}`;
+          hookMeta.deviceClass = profile.deviceClass;
+          hookMeta.orientation = profile.orientation;
+          hookMeta.colorScheme = colorScheme;
+          hookMeta.dataState = dataState;
+          hookMeta.reducedMotion = reducedMotion;
+          hookMeta.network = network;
+          hookMeta.cpuThrottle = cpuThrottle;
+          hookMeta.flowId = flow.id;
+          hookMeta.hasTouch = profile.hasTouch;
+          hookMeta.isMobile = profile.isMobile;
+          hookMeta.updateBaselines = updateBaselines;
+          hookMeta.selectedPlugins = [...selectedPluginIds];
+          if (plan.target.rootSelector !== undefined) hookMeta.rootSelector = plan.target.rootSelector;
           await invokeHook(
             selectedPlugins,
             "onContextCreate",
@@ -358,12 +389,21 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
             failure = flowResult.error ?? new Error(`Flow ${flow.id} failed`);
           } else {
             try {
+              await invokeHook(selectedPlugins, "onAfterFlow", makeHookContext(runId, cwd, hookMeta, plan));
               const diagnostics = await driver.getDiagnostics();
-              const diagnosticFailure = checkDiagnostics(plan, diagnostics);
+              const diagnosticFailure = checkDiagnostics(plan, diagnostics, {
+                skipConsoleNet: selectedPluginIds.has(PROBE_CONSOLE_NET_ID),
+              });
               if (diagnosticFailure) {
                 failure = new Error(diagnosticFailure);
               } else if (plan.globalChecks.horizontalOverflow) {
-                const layout = await driver.checkLayout({ checks: ["no-horizontal-overflow"] });
+                const layout = selectedPluginIds.has(PROBE_LAYOUT_ID)
+                  ? await runLayoutProbe(hookMeta, {
+                      trigger: "final",
+                      checks: ["no-horizontal-overflow"],
+                      includeInternal: false,
+                    })
+                  : await driver.checkLayout({ checks: ["no-horizontal-overflow"] });
                 if (!layout.passed) failure = new Error(layout.message ?? "Horizontal overflow detected");
               }
             } catch (error) {

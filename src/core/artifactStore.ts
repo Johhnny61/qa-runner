@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, resolve as resolvePath } from "node:path";
 
 export type ArtifactData = string | Uint8Array;
@@ -8,6 +8,8 @@ export interface ArtifactStore {
   save(relativePath: string, data: ArtifactData): Promise<string>;
   delete(relativePath: string): Promise<boolean>;
   getRelativeKey(...segments: string[]): string;
+  /** Optional reader used for baselines; returns undefined when the artifact does not exist. */
+  read?(relativePath: string): Promise<Uint8Array | undefined>;
 }
 
 export class LocalArtifactStore implements ArtifactStore {
@@ -50,6 +52,16 @@ export class LocalArtifactStore implements ArtifactStore {
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
+  async read(relativePath: string): Promise<Uint8Array | undefined> {
+    const file = resolvePath(this.rootDir, this.getRelativeKey(relativePath));
+    try {
+      return await readFile(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw error;
     }
   }

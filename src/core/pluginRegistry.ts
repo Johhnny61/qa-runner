@@ -20,9 +20,18 @@ export interface QaPluginHooks {
   readonly onContextCreate?: QaHook;
   readonly onBeforeStep?: QaHook;
   readonly onAfterStep?: QaHook;
+  readonly onAfterFlow?: QaHook;
   readonly onFailure?: QaHook;
   readonly onReport?: QaHook;
 }
+
+export interface QaCommandResult {
+  readonly message?: string;
+  readonly artifact?: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+}
+
+export type QaCommand = (context: QaHookContext) => void | QaCommandResult | Promise<void | QaCommandResult>;
 
 export interface QaPlugin {
   readonly id: string;
@@ -31,6 +40,8 @@ export interface QaPlugin {
   readonly kind: PluginKind;
   readonly defaultEnabled: boolean;
   readonly hooks: QaPluginHooks;
+  /** Optional step-action handlers owned by this plugin (e.g. probe-layout owns checkLayout). */
+  readonly commands?: Partial<Record<Step["action"], QaCommand>>;
 }
 
 export interface PluginFilterOptions {

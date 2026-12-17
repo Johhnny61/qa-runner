@@ -25,6 +25,7 @@ const USAGE = `Usage:
     --disable-modules <list>      Plugin/module denylist (wins over --modules)
     --headed                      Show browser windows
     --record-all                  Keep video for passing cases too
+    --update-baselines            Overwrite qa/baselines screenshots with current images
   qa report ...                   Not connected yet (later parts)`;
 
 function errorMessage(error: unknown): string {
@@ -134,6 +135,7 @@ async function runCommand(args: readonly string[]): Promise<number> {
     disableModules?: string;
     headed?: boolean;
     recordAll?: boolean;
+    updateBaselines?: boolean;
   } = {};
   const positional: string[] = [];
 
@@ -177,13 +179,14 @@ async function runCommand(args: readonly string[]): Promise<number> {
     const equals = arg.indexOf("=");
     const flag = equals >= 0 ? arg.slice(0, equals) : arg;
     const inlineValue = equals >= 0 ? arg.slice(equals + 1) : undefined;
-    if (flag === "--headed" || flag === "--record-all") {
+    if (flag === "--headed" || flag === "--record-all" || flag === "--update-baselines") {
       if (inlineValue !== undefined) {
         console.error(`Flag ${flag} does not take a value\n${USAGE}`);
         return EXIT_CONFIG;
       }
       if (flag === "--headed") overrides.headed = true;
-      else overrides.recordAll = true;
+      else if (flag === "--record-all") overrides.recordAll = true;
+      else overrides.updateBaselines = true;
       continue;
     }
     if (!RUN_VALUE_FLAGS.has(flag)) {

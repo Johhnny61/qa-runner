@@ -1,6 +1,6 @@
 import type { Step, TestPlan } from "../contracts/schema.js";
 import type { ArtifactStore } from "../core/artifactStore.js";
-import type { QaHookContext, QaPlugin, PluginRegistry } from "../core/pluginRegistry.js";
+import type { QaCommand, QaHookContext, QaPlugin, PluginRegistry } from "../core/pluginRegistry.js";
 import type { DeviceDriver, DriverCheckResult } from "../drivers/types.js";
 import { describeLocator } from "./locatorResolver.js";
 
@@ -12,6 +12,7 @@ export interface StepResult {
   readonly status: StepStatus;
   readonly message?: string;
   readonly artifact?: string;
+  readonly details?: Readonly<Record<string, unknown>>;
   readonly durationMs: number;
 }
 
@@ -37,10 +38,10 @@ export interface ActionRunnerOptions {
 
 /** Probe actions can be owned by an optional module plugin; when registered but not selected they SKIP cleanly. */
 const ACTION_MODULES: Partial<Record<Step["action"], readonly string[]>> = {
-  checkLayout: ["layout"],
-  checkMotion: ["motion"],
-  checkReducedMotion: ["reduced-motion", "motion"],
-  screenshot: ["screenshots", "screenshot"],
+  checkLayout: ["probe-layout"],
+  checkMotion: ["probe-motion"],
+  checkReducedMotion: ["probe-motion"],
+  screenshot: ["probe-visual"],
 };
 
 function stepDetail(step: Step): string {
@@ -134,12 +135,29 @@ export class ActionRunner {
     };
   }
 
+  private actionOwnerIds(action: Step["action"]): string[] {
+    const ids = new Set<string>(ACTION_MODULES[action] ?? []);
+    if (this.registry) {
+      for (const plugin of this.registry.list()) {
+        if (plugin.commands?.[action]) ids.add(plugin.id);
+      }
+    }
+    return [...ids];
+  }
+
   private isActionDisabled(step: Step): string | undefined {
-    const candidates = ACTION_MODULES[step.action];
-    if (!candidates || !this.registry) return undefined;
+    if (!this.registry) return undefined;
     const selected = new Set(this.plugins.map((plugin) => plugin.id));
-    for (const id of candidates) {
+    for (const id of this.actionOwnerIds(step.action)) {
       if (this.registry.has(id) && !selected.has(id)) return `Module "${id}" is disabled`;
+    }
+    return undefined;
+  }
+
+  private findCommand(action: Step["action"]): { plugin: QaPlugin; command: QaCommand } | undefined {
+    for (const plugin of this.plugins) {
+      const command = plugin.commands?.[action];
+      if (command) return { plugin, command };
     }
     return undefined;
   }
@@ -148,8 +166,20 @@ export class ActionRunner {
     if (!check.passed) throw new Error(check.message ?? `${label} failed`);
   }
 
-  private async executeStep(step: Step): Promise<{ message?: string; artifact?: string }> {
+  private async executeStep(
+    step: Step,
+    stepIndex: number,
+  ): Promise<{ message?: string; artifact?: string; details?: Readonly<Record<string, unknown>> }> {
     const { driver } = this;
+    const owner = this.findCommand(step.action);
+    if (owner) {
+      const outcome = await owner.command(this.makeHookContext(step, stepIndex));
+      return {
+        ...(outcome?.message !== undefined ? { message: outcome.message } : {}),
+        ...(outcome?.artifact !== undefined ? { artifact: outcome.artifact } : {}),
+        ...(outcome?.details !== undefined ? { details: outcome.details } : {}),
+      };
+    }
     switch (step.action) {
       case "goto": {
         const url = resolveNavigationUrl(this.baseUrl, step.url);
@@ -284,6 +314,7 @@ export class ActionRunner {
         continue;
       }
 
+      this.hookMeta.activeStep = { index, action: step.action };
       try {
         const before = this.makeHookContext(step, index);
         await this.runHooks("onBeforeStep", before);
@@ -292,6 +323,7 @@ export class ActionRunner {
             typeof this.hookMeta.skipReason === "string" ? this.hookMeta.skipReason : "Skipped by plugin hook";
           delete this.hookMeta.skipStep;
           delete this.hookMeta.skipReason;
+          delete this.hookMeta.activeStep;
           results.push({
             index,
             action: step.action,
@@ -302,18 +334,23 @@ export class ActionRunner {
           continue;
         }
 
-        const outcome = await this.executeStep(step);
+        const outcome = await this.executeStep(step, index);
         await this.runHooks("onAfterStep", this.makeHookContext(step, index));
+        this.hookMeta.lastStep = { index, action: step.action };
+        delete this.hookMeta.activeStep;
         results.push({
           index,
           action: step.action,
           status: "passed",
           ...(outcome.message !== undefined ? { message: outcome.message } : {}),
           ...(outcome.artifact !== undefined ? { artifact: outcome.artifact } : {}),
+          ...(outcome.details !== undefined ? { details: outcome.details } : {}),
           durationMs: Date.now() - started,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        this.hookMeta.lastStep = { index, action: step.action };
+        delete this.hookMeta.activeStep;
         results.push({
           index,
           action: step.action,
