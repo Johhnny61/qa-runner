@@ -1,0 +1,286 @@
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { writeJsonSchema } from "./contracts/exportJsonSchema.js";
+import { TestPlanSchema } from "./contracts/schema.js";
+import { RunnerConfigError, runPlan, type RunOverrides } from "./engine/runner.js";
+
+const EXIT_OK = 0;
+const EXIT_FAILURE = 1;
+const EXIT_CONFIG = 2;
+
+const USAGE = `Usage:
+  qa validate [path]              Validate a test plan (default: test-plan.json)
+  qa export-schema --out <dir>    Write <dir>/schema.json (default dir: qa)
+  qa run [plan] [options]         Run a plan on Playwright devices
+    --plan <path>                 Plan path (default: test-plan.json)
+    --target <type>               vite-pwa | web-url | ios-native | android-native | desktop-app
+    --url <url>                   Target a live web URL (forces web-url unless --target given)
+    --devices <list>              Comma-separated classes/aliases: all, mobile, tablets, desktop, desktop-webkit, ...
+    --orientation <value>         portrait | landscape | both
+    --flow <id>                   Run only one flow id (top-level steps are flow "main")
+    --modules <list>              Plugin/module allowlist (comma-separated)
+    --disable-modules <list>      Plugin/module denylist (wins over --modules)
+    --headed                      Show browser windows
+    --record-all                  Keep video for passing cases too
+  qa report ...                   Not connected yet (later parts)`;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function displayPath(filePath: string): string {
+  const rel = relative(process.cwd(), filePath);
+  return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : filePath;
+}
+
+async function validatePlan(args: readonly string[]): Promise<number> {
+  if (args.length > 1 || args.some((arg) => arg.startsWith("--"))) {
+    console.error("Usage: qa validate [path]");
+    return EXIT_CONFIG;
+  }
+  const filePath = resolve(args[0] ?? "test-plan.json");
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (error) {
+    console.error(`Config error: cannot read ${displayPath(filePath)}: ${errorMessage(error)}`);
+    return EXIT_CONFIG;
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch (error) {
+    console.error(`Config error: invalid JSON in ${displayPath(filePath)}: ${errorMessage(error)}`);
+    return EXIT_CONFIG;
+  }
+
+  const parsed = TestPlanSchema.safeParse(data);
+  if (!parsed.success) {
+    const { issues } = parsed.error;
+    console.error(`Config error: ${displayPath(filePath)} does not match schema (${issues.length} issues):`);
+    for (const issue of issues.slice(0, 20)) {
+      const issuePath = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
+      console.error(`  ${issuePath}: ${issue.message}`);
+    }
+    if (issues.length > 20) console.error(`  ... and ${issues.length - 20} more`);
+    return EXIT_CONFIG;
+  }
+
+  console.log(
+    `OK: ${displayPath(filePath)} is valid (steps: ${parsed.data.steps.length}, flows: ${parsed.data.flows.length})`,
+  );
+  return EXIT_OK;
+}
+
+async function exportSchema(args: readonly string[]): Promise<number> {
+  let outDir: string | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--out") {
+      const value = args[index + 1];
+      if (!value) {
+        console.error("Usage: qa export-schema --out <dir>");
+        return EXIT_CONFIG;
+      }
+      outDir = value;
+      index += 1;
+    } else if (arg.startsWith("--out=")) {
+      const value = arg.slice("--out=".length);
+      if (!value) {
+        console.error("Usage: qa export-schema --out <dir>");
+        return EXIT_CONFIG;
+      }
+      outDir = value;
+    } else {
+      console.error("Usage: qa export-schema --out <dir>");
+      return EXIT_CONFIG;
+    }
+  }
+
+  const file = await writeJsonSchema(outDir ?? "qa");
+  console.log(`Schema written: ${displayPath(file)}`);
+  return EXIT_OK;
+}
+
+function notConnected(command: "run" | "report"): number {
+  console.error(`qa ${command}: not connected yet; this command will be available in later parts.`);
+  return EXIT_CONFIG;
+}
+
+const RUN_VALUE_FLAGS = new Set([
+  "--plan",
+  "--target",
+  "--url",
+  "--devices",
+  "--orientation",
+  "--flow",
+  "--modules",
+  "--disable-modules",
+]);
+
+async function runCommand(args: readonly string[]): Promise<number> {
+  const overrides: {
+    planPath?: string;
+    target?: string;
+    url?: string;
+    devices?: string;
+    orientation?: string;
+    flow?: string;
+    modules?: string;
+    disableModules?: string;
+    headed?: boolean;
+    recordAll?: boolean;
+  } = {};
+  const positional: string[] = [];
+
+  const setValue = (flag: string, value: string): boolean => {
+    switch (flag) {
+      case "--plan":
+        overrides.planPath = value;
+        return true;
+      case "--target":
+        overrides.target = value;
+        return true;
+      case "--url":
+        overrides.url = value;
+        return true;
+      case "--devices":
+        overrides.devices = value;
+        return true;
+      case "--orientation":
+        overrides.orientation = value;
+        return true;
+      case "--flow":
+        overrides.flow = value;
+        return true;
+      case "--modules":
+        overrides.modules = value;
+        return true;
+      case "--disable-modules":
+        overrides.disableModules = value;
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (!arg.startsWith("--")) {
+      positional.push(arg);
+      continue;
+    }
+    const equals = arg.indexOf("=");
+    const flag = equals >= 0 ? arg.slice(0, equals) : arg;
+    const inlineValue = equals >= 0 ? arg.slice(equals + 1) : undefined;
+    if (flag === "--headed" || flag === "--record-all") {
+      if (inlineValue !== undefined) {
+        console.error(`Flag ${flag} does not take a value\n${USAGE}`);
+        return EXIT_CONFIG;
+      }
+      if (flag === "--headed") overrides.headed = true;
+      else overrides.recordAll = true;
+      continue;
+    }
+    if (!RUN_VALUE_FLAGS.has(flag)) {
+      console.error(`Unknown option: ${flag}\n${USAGE}`);
+      return EXIT_CONFIG;
+    }
+    let value = inlineValue;
+    if (value === undefined) {
+      index += 1;
+      value = args[index];
+    }
+    if (!value) {
+      console.error(`Option ${flag} requires a value\n${USAGE}`);
+      return EXIT_CONFIG;
+    }
+    if (!setValue(flag, value)) {
+      console.error(`Unknown option: ${flag}\n${USAGE}`);
+      return EXIT_CONFIG;
+    }
+  }
+
+  if (positional.length > 1) {
+    console.error(`qa run accepts at most one plan path\n${USAGE}`);
+    return EXIT_CONFIG;
+  }
+  if (positional.length === 1 && overrides.planPath === undefined) {
+    overrides.planPath = positional[0]!;
+  }
+
+  const summary = await runPlan(overrides satisfies RunOverrides);
+  console.log(`Run ${summary.runId}: ${summary.passed}/${summary.total} passed, ${summary.failed} failed`);
+  for (const item of summary.cases) {
+    if (item.status === "passed") {
+      console.log(`PASS ${item.label}${item.video ? ` video=${item.video}` : ""}`);
+    } else {
+      console.log(`FAIL ${item.label}: ${item.error ?? "unknown error"}`);
+    }
+  }
+  console.log(`Artifacts: ${summary.artifactRoot}/${summary.runId}`);
+  return summary.exitCode;
+}
+
+export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  const [command, ...args] = argv;
+  try {
+    switch (command) {
+      case "validate":
+        return await validatePlan(args);
+      case "export-schema":
+        return await exportSchema(args);
+      case "run":
+        return await runCommand(args);
+      case "report":
+        return notConnected("report");
+      case "-h":
+      case "--help":
+        console.log(USAGE);
+        return EXIT_OK;
+      case undefined:
+        console.error(USAGE);
+        return EXIT_CONFIG;
+      default:
+        console.error(`Unknown command: ${command}\n${USAGE}`);
+        return EXIT_CONFIG;
+    }
+  } catch (error) {
+    if (error instanceof RunnerConfigError) {
+      console.error(error.message.startsWith("Config error:") ? error.message : `Config error: ${error.message}`);
+      return EXIT_CONFIG;
+    }
+    if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "NOT_IMPLEMENTED") {
+      console.error(errorMessage(error));
+      return EXIT_CONFIG;
+    }
+    console.error(`Error: ${errorMessage(error)}`);
+    return EXIT_FAILURE;
+  }
+}
+
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error: unknown) => {
+      console.error(`Error: ${errorMessage(error)}`);
+      process.exitCode = EXIT_FAILURE;
+    },
+  );
+}

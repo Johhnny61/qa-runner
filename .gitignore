@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.runs/
+qa/.runs/
+*.tsbuildinfo
+.DS_Store

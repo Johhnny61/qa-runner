@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 2,
+  "target": {
+    "type": "vite-pwa",
+    "baseUrl": "http://localhost:5173",
+    "allowHosts": ["localhost"],
+    "mockRoutes": [],
+    "unexpected": true
+  },
+  "devices": { "classes": ["smart-fridge"], "orientation": "diagonal" },
+  "modules": { "enabled": [], "disabled": [] },
+  "matrix": {
+    "colorScheme": ["light"],
+    "reducedMotion": ["no-preference"],
+    "orientation": ["portrait"],
+    "network": ["4g"],
+    "cpuThrottle": [2],
+    "dataStates": ["default"]
+  },
+  "steps": [
+    { "action": "goto", "url": "/" },
+    { "action": "tap", "target": { "selector": "#submit" } },
+    { "action": "eval", "code": "document.cookie" },
+    { "action": "while", "condition": "true" }
+  ],
+  "globalChecks": {},
+  "ignoreConsolePatterns": ["("],
+  "flows": []
+}

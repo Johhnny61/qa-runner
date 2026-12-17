@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "target": {
+    "type": "vite-pwa",
+    "baseUrl": "http://localhost:5173",
+    "serverCommand": "npm run dev -- --port 5173",
+    "rootSelector": "#app",
+    "allowHosts": ["localhost", "api.smart-uni.example"],
+    "blockExternal": true,
+    "mockRoutes": [
+      {
+        "url": "**/api/profile",
+        "method": "GET",
+        "status": 200,
+        "headers": { "content-type": "application/json" },
+        "body": { "id": "student-1", "name": "Test Student", "group": "CS-101" },
+        "delayMs": 25
+      },
+      {
+        "url": "**/api/session",
+        "method": "POST",
+        "status": 201,
+        "body": { "ok": true }
+      }
+    ]
+  },
+  "devices": {
+    "classes": ["mobile", "desktop", "desktop-webkit"],
+    "orientation": "both"
+  },
+  "modules": {
+    "enabled": ["smoke", "layout"],
+    "disabled": ["visual-regression"]
+  },
+  "matrix": {
+    "colorScheme": ["light", "dark"],
+    "reducedMotion": ["no-preference", "reduce"],
+    "orientation": ["portrait", "landscape"],
+    "network": ["online", "slow-3g", "offline"],
+    "cpuThrottle": [1, 4],
+    "locale": ["ru-RU", "en-US"],
+    "timezone": ["Europe/Moscow"],
+    "dataStates": ["default", "empty", "edge", "loading", "error", "offline"]
+  },
+  "steps": [
+    { "action": "goto", "url": "/" },
+    { "action": "waitFor", "target": { "testId": "app-shell" }, "state": "visible", "timeoutMs": 5000 },
+    { "action": "assertVisible", "target": { "testId": "home-title" } },
+    { "action": "assertHidden", "target": { "testId": "loading-indicator" } },
+    { "action": "checkLayout", "target": { "testId": "app-shell" }, "checks": ["no-horizontal-overflow", "within-viewport", "tap-target-size"] },
+    { "action": "checkMotion", "target": { "testId": "home-title" } },
+    { "action": "checkReducedMotion", "target": { "testId": "home-title" }, "maxDurationMs": 10 },
+    { "action": "screenshot", "name": "home", "fullPage": true }
+  ],
+  "globalChecks": {
+    "consoleErrors": true,
+    "pageErrors": true,
+    "failedRequests": true,
+    "brokenImages": true,
+    "horizontalOverflow": true,
+    "minTapTargetPx": 44
+  },
+  "ignoreConsolePatterns": [
+    "ResizeObserver loop limit exceeded",
+    "^\\[vite\\] connect ENOENT"
+  ],
+  "flows": [
+    {
+      "id": "login-flow",
+      "name": "Student login",
+      "description": "Signs in through the login form and opens the schedule",
+      "steps": [
+        { "action": "goto", "url": "/login" },
+        { "action": "setStorage", "area": "local", "key": "qa.locale", "value": "ru-RU" },
+        { "action": "reload" },
+        { "action": "fill", "target": { "label": "Email" }, "value": "student@example.com" },
+        { "action": "fill", "target": { "label": "Password" }, "value": "secret" },
+        { "action": "select", "target": { "label": "Group" }, "value": "CS-101" },
+        { "action": "tap", "target": { "role": "button", "name": "Sign in" } },
+        { "action": "waitFor", "target": { "testId": "schedule-list" }, "state": "visible", "timeoutMs": 8000 },
+        { "action": "assertText", "target": { "testId": "welcome-title" }, "text": "Welcome", "exact": false },
+        { "action": "scrollTo", "target": { "role": "heading", "name": "Schedule" }, "block": "center" },
+        { "action": "pressKey", "key": "Tab" },
+        { "action": "assertVisible", "target": { "text": "Monday", "nth": 0 } },
+        { "action": "tap", "target": { "testId": "open-filters" } },
+        { "action": "assertText", "target": { "role": "heading", "name": "Filters" }, "text": "Filters" },
+        { "action": "screenshot", "name": "filters-open", "target": { "testId": "filters-panel" } },
+        { "action": "assertHidden", "target": { "testId": "login-error" } }
+      ]
+    }
+  ]
+}
