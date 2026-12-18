@@ -1,0 +1,1573 @@
+import { spawn } from "node:child_process";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { TestPlanSchema } from "./contracts/schema.js";
+import { RunnerConfigError } from "./engine/runner.js";
+
+export const ANALYZE_DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
+export const ANALYZE_DEFAULT_CONCURRENCY = 2;
+export const ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS = 2;
+export const ANALYZE_DEFAULT_TIMEOUT_MS = 120_000;
+export const ANALYZE_MODELS_TIMEOUT_MS = 5_000;
+
+const TMP_REL = "qa/.tmp";
+const SCHEMA_REL = "qa/schema.json";
+const PLAN_REL = "qa/test-plan.json";
+const MAX_OUTPUT_CHARS = 200_000;
+const FLOW_ID_RE = /^[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*$/;
+const ALLOWED_HOST_RE = /^\S+$/;
+
+const DEFAULT_ACTIONS = [
+  "goto",
+  "reload",
+  "setStorage",
+  "tap",
+  "fill",
+  "select",
+  "scrollTo",
+  "pressKey",
+  "waitFor",
+  "assertVisible",
+  "assertHidden",
+  "assertText",
+  "checkLayout",
+  "screenshot",
+  "checkMotion",
+  "checkReducedMotion",
+];
+
+export interface AnalyzeOptions {
+  model?: string;
+  concurrency?: number;
+  maxFixAttempts?: number;
+  keepTmp?: boolean;
+  dryRun?: boolean;
+  cwd?: string;
+  timeoutMs?: number;
+  opencodeBin?: string;
+  onProgress?: (message: string) => void;
+}
+
+export interface ParsedAnalyzeArgs {
+  help: boolean;
+  options: AnalyzeOptions;
+  wizard: boolean;
+  noInteractive: boolean;
+}
+
+export interface OpencodeModelsResult {
+  readonly models: string[];
+  readonly fallback: boolean;
+  readonly error?: string;
+}
+
+export interface MissingTestId {
+  suggestedTestId?: string;
+  screen?: string;
+  element?: string;
+  reason?: string;
+}
+
+export interface AnalyzeResult {
+  dryRun: boolean;
+  model: string;
+  concurrency: number;
+  maxFixAttempts: number;
+  keepTmp: boolean;
+  timeoutMs: number;
+  tmpDirRel: string;
+  planPathRel: string;
+  planPath: string;
+  tasks: Array<{ id: string; outputPathRel: string }>;
+  validated: boolean;
+  validationAttempts: number;
+  fixAttemptsUsed: number;
+  steps: number;
+  flows: number;
+  missingTestIds: MissingTestId[];
+  stats: { routes: number; api: number; testIds: number; flows: number; steps: number };
+  tmpRemoved: boolean;
+}
+
+type JsonObject = { [key: string]: unknown };
+
+interface AnalysisTask {
+  id: "stack-routes" | "selectors" | "flows";
+  outputPath: string;
+  outputRel: string;
+  logPath: string;
+  prompt: string;
+}
+
+interface InvocationBase {
+  command: string;
+  model: string;
+  cwd: string;
+  timeoutMs: number;
+}
+
+interface OpencodeResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  spawnError: string | null;
+  durationMs: number;
+}
+
+interface ValidationOutcome {
+  ok: boolean;
+  data: unknown;
+  errors: string[];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePositiveInteger(flag: string, value: string, min: number): number {
+  if (!/^\d+$/.test(value)) {
+    throw new RunnerConfigError(`Invalid value for ${flag}: "${value}" (expected integer >= ${min})`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    throw new RunnerConfigError(`Invalid value for ${flag}: "${value}" (expected integer >= ${min})`);
+  }
+  return parsed;
+}
+
+export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
+  const options: AnalyzeOptions = {
+    model: ANALYZE_DEFAULT_MODEL,
+    concurrency: ANALYZE_DEFAULT_CONCURRENCY,
+    maxFixAttempts: ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
+    keepTmp: false,
+    dryRun: false,
+  };
+  let wizard = false;
+  let noInteractive = false;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "-h" || arg === "--help") {
+      return { help: true, options, wizard, noInteractive };
+    }
+    if (arg === "--wizard" || arg === "-i") {
+      wizard = true;
+      continue;
+    }
+    if (arg === "--no-interactive") {
+      noInteractive = true;
+      continue;
+    }
+    if (arg === "--keep-tmp") {
+      options.keepTmp = true;
+      continue;
+    }
+    if (arg === "--dry-run") {
+      options.dryRun = true;
+      continue;
+    }
+    const equals = arg.indexOf("=");
+    const flag = arg.startsWith("--") && equals >= 0 ? arg.slice(0, equals) : arg;
+    const inlineValue = arg.startsWith("--") && equals >= 0 ? arg.slice(equals + 1) : undefined;
+    if (flag === "--model" || flag === "--concurrency" || flag === "--max-fix-attempts") {
+      let value = inlineValue;
+      if (value === undefined) {
+        index += 1;
+        value = args[index];
+      }
+      if (!value) {
+        throw new RunnerConfigError(`Option ${flag} requires a value`);
+      }
+      if (flag === "--model") {
+        if (!/^\S+\/\S+$/.test(value)) {
+          throw new RunnerConfigError(
+            `Invalid value for --model: "${value}" (expected <provider/model>)`,
+          );
+        }
+        options.model = value;
+      } else if (flag === "--concurrency") {
+        options.concurrency = parsePositiveInteger(flag, value, 1);
+      } else {
+        options.maxFixAttempts = parsePositiveInteger(flag, value, 0);
+      }
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      throw new RunnerConfigError(`Unknown option for qa analyze: ${arg}`);
+    }
+    throw new RunnerConfigError(`Unexpected argument for qa analyze: ${arg}`);
+  }
+
+  return { help: false, options, wizard, noInteractive };
+}
+
+function resolveTimeoutMs(options: AnalyzeOptions): number {
+  if (options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+    return Math.floor(options.timeoutMs);
+  }
+  const fromEnv = process.env.QA_ANALYZE_TIMEOUT_MS;
+  if (fromEnv && /^\d+$/.test(fromEnv) && Number(fromEnv) > 0) {
+    return Number(fromEnv);
+  }
+  return ANALYZE_DEFAULT_TIMEOUT_MS;
+}
+
+function resolveOpencodeCommand(options: AnalyzeOptions): string {
+  if (options.opencodeBin && options.opencodeBin.trim()) return options.opencodeBin.trim();
+  const fromEnv = process.env.QA_OPENCODE_BIN;
+  if (fromEnv && fromEnv.trim()) return fromEnv.trim();
+  return process.platform === "win32" ? "opencode.cmd" : "opencode";
+}
+
+function orderModelsWithDefault(models: readonly string[]): string[] {
+  const ordered: string[] = [ANALYZE_DEFAULT_MODEL];
+  for (const model of models) {
+    if (model !== ANALYZE_DEFAULT_MODEL && !ordered.includes(model)) ordered.push(model);
+  }
+  return ordered;
+}
+
+export function parseOpencodeModels(output: string): string[] {
+  const clean = output.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    for (const rawToken of line.split(/\s+/)) {
+      const token = rawToken
+        .replace(/^[\s([{"']+/, "")
+        .replace(/[\s)\]},;"']+$/, "");
+      if (!token || token.includes("://") || /[{}"']/.test(token)) continue;
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:@+\/-]*$/.test(token)) continue;
+      if (!seen.has(token)) {
+        seen.add(token);
+        ids.push(token);
+      }
+    }
+  }
+  return ids;
+}
+
+/** Best-effort `opencode models` lookup with a short timeout; always offers the default model. */
+export function listOpencodeModels(options: {
+  opencodeBin?: string;
+  cwd?: string;
+  timeoutMs?: number;
+} = {}): Promise<OpencodeModelsResult> {
+  const command = resolveOpencodeCommand({
+    ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
+  });
+  const requestedMs =
+    options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+      ? Math.floor(options.timeoutMs)
+      : ANALYZE_MODELS_TIMEOUT_MS;
+  const timeoutMs = Math.max(1, Math.min(requestedMs, ANALYZE_MODELS_TIMEOUT_MS));
+  const cwd = resolve(options.cwd ?? process.cwd());
+
+  return new Promise((resolvePromise) => {
+    let stdout = "";
+    let settled = false;
+    let child: ReturnType<typeof spawn> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (models: readonly string[], fallback: boolean, error?: string): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+        // Streams may already be closed.
+      }
+      resolvePromise({
+        models: orderModelsWithDefault(models),
+        fallback,
+        ...(error !== undefined ? { error } : {}),
+      });
+    };
+
+    timer = setTimeout(() => {
+      try {
+        child?.kill("SIGKILL");
+      } catch {
+        // Process may already be gone.
+      }
+      finish([], true, `timeout ${timeoutMs}ms`);
+    }, timeoutMs);
+
+    try {
+      child = spawn(command, ["models"], {
+        cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env },
+      });
+    } catch (error) {
+      finish([], true, errorMessage(error));
+      return;
+    }
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout = appendCapped(stdout, chunk);
+    });
+    child.stderr?.resume();
+    child.once("error", (error: Error) => {
+      finish([], true, errorMessage(error));
+    });
+    child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      if (code !== 0) {
+        finish([], true, `exit ${code ?? signal ?? "null"}`);
+        return;
+      }
+      const parsed = parseOpencodeModels(stdout);
+      if (parsed.length === 0) {
+        finish([], true, "empty output");
+        return;
+      }
+      finish(parsed, false);
+    });
+  });
+}
+
+function readPath(obj: unknown, path: readonly string[]): unknown {
+  let current: unknown = obj;
+  for (const key of path) {
+    if (!isObject(current)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function stringEnum(obj: unknown, path: readonly string[]): string[] {
+  const value = readPath(obj, path);
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function extractAllowedActions(schema: JsonObject): string[] {
+  const oneOf = readPath(schema, ["properties", "steps", "items", "oneOf"]);
+  if (Array.isArray(oneOf)) {
+    const actions: string[] = [];
+    for (const entry of oneOf) {
+      const action = readPath(entry, ["properties", "action", "const"]);
+      if (typeof action === "string" && !actions.includes(action)) actions.push(action);
+    }
+    if (actions.length > 0) return actions;
+  }
+  return [...DEFAULT_ACTIONS];
+}
+
+function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): AnalysisTask[] {
+  const tmpDir = resolve(cwd, TMP_REL);
+  const stackRel = `${TMP_REL}/stack-routes.json`;
+  const selectorsRel = `${TMP_REL}/selectors.json`;
+  const flowsRel = `${TMP_REL}/flows.json`;
+  const actionsText = schemaActions.join(", ");
+
+  const stackPrompt = [
+    "You are an isolated headless QA analysis worker with fresh context.",
+    `Project working directory: ${cwd}`,
+    `Read the project's package.json, vite.config.* / build config, router/route definitions and API sources as needed.`,
+    "Do not modify any project file. Do not start servers, install packages or run destructive commands.",
+    `Your ONLY write target is this file: ${stackRel}`,
+    "Write strictly valid JSON (UTF-8, no markdown fences, no comments) with this shape:",
+    "{",
+    '  "targetType": "vite-pwa | web-url | ios-native | android-native | desktop-app",',
+    '  "baseUrl": "http://127.0.0.1:4173",',
+    '  "serverCommand": "npm run dev -- --host 127.0.0.1 --port 4173 (or null)",',
+    '  "rootSelector": "optional string",',
+    '  "blockExternal": true,',
+    '  "allowHosts": [],',
+    '  "mockRoutes": [{"url": "/api/example", "method": "GET", "status": 200, "body": {}}],',
+    '  "stack": ["vite", "react"],',
+    '  "routes": [{"path": "/", "name": "home", "description": "..."}],',
+    '  "api": [{"method": "GET", "url": "/api/items", "description": "..."}],',
+    '  "notes": "short notes"',
+    "}",
+    "Detect stack frameworks, target type, dev server URL/command, all routes/screens and all API endpoints you can find.",
+    "If something is unknown, use an empty array or empty string; keep keys valid.",
+    "After writing the file, reply with a one-line confirmation only.",
+  ].join("\n");
+
+  const selectorsPrompt = [
+    "You are an isolated headless QA analysis worker with fresh context.",
+    `Project working directory: ${cwd}`,
+    "Analyze UI source files (HTML, JSX/TSX, Vue/Svelte templates, etc.) for interactive elements and accessible names.",
+    "Do not modify any project file. Do not start servers, install packages or run destructive commands.",
+    `Your ONLY write target is this file: ${selectorsRel}`,
+    "Write strictly valid JSON (UTF-8, no markdown fences, no comments) with this shape:",
+    "{",
+    '  "testIds": ["every existing data-testid value"],',
+    '  "roles": [{"role": "button", "name": "accessible name"}],',
+    '  "labels": ["form labels"],',
+    '  "texts": ["visible button/link/heading texts"],',
+    '  "missingTestIds": [{"screen": "/", "element": "description of control", "suggestedTestId": "kebab-case-id", "reason": "why it needs testId"}],',
+    '  "notes": "short notes"',
+    "}",
+    "List ALL existing data-testid attributes. For key interactive elements (buttons, inputs, nav links, tabs) lacking a data-testid, add an entry to missingTestIds with a stable suggestedTestId.",
+    "After writing the file, reply with a one-line confirmation only.",
+  ].join("\n");
+
+  const flowsPrompt = [
+    "You are an isolated headless QA analysis worker with fresh context.",
+    `Project working directory: ${cwd}`,
+    "Read qa/schema.json for allowed step actions and locator shapes. Inspect the project's UI/routes to understand key screens.",
+    "Do not modify any project file. Do not start servers, install packages or run destructive commands.",
+    `Your ONLY write target is this file: ${flowsRel}`,
+    "Write strictly valid JSON (UTF-8, no markdown fences, no comments) with this shape:",
+    "{",
+    '  "steps": [{"action": "goto", "url": "/"}],',
+    '  "flows": [{"id": "main-flow", "name": "Main flow", "description": "short description", "steps": [{"action": "goto", "url": "/"}, {"action": "checkLayout", "checks": ["no-horizontal-overflow"]}]}],',
+    '  "notes": "short notes"',
+    "}",
+    "Rules:",
+    "- Produce short flows for key screens (typically 2-8 flows, 1-5 steps each, at most 500 steps total).",
+    `- Use ONLY actions defined in qa/schema.json: ${actionsText}.`,
+    '- Use ONLY locator shapes allowed by qa/schema.json: {"testId":"..."} or {"role":"...","name":"..."} or {"label":"..."} or {"text":"...","nth":0}.',
+    "- Never use CSS selectors, XPath, querySelector, placeholder keys or any other locator properties.",
+    "- Flow ids must match ^[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*$ (max 64 chars).",
+    "- Start each flow with goto; avoid destructive actions.",
+    "- Top-level 'steps' is the main smoke flow; each flow must have at least one step.",
+    "After writing the file, reply with a one-line confirmation only.",
+  ].join("\n");
+
+  return [
+    {
+      id: "stack-routes",
+      outputPath: resolve(tmpDir, "stack-routes.json"),
+      outputRel: stackRel,
+      logPath: resolve(tmpDir, "stack-routes.log"),
+      prompt: stackPrompt,
+    },
+    {
+      id: "selectors",
+      outputPath: resolve(tmpDir, "selectors.json"),
+      outputRel: selectorsRel,
+      logPath: resolve(tmpDir, "selectors.log"),
+      prompt: selectorsPrompt,
+    },
+    {
+      id: "flows",
+      outputPath: resolve(tmpDir, "flows.json"),
+      outputRel: flowsRel,
+      logPath: resolve(tmpDir, "flows.log"),
+      prompt: flowsPrompt,
+    },
+  ];
+}
+
+function appendCapped(current: string, chunk: string): string {
+  const next = current + chunk;
+  return next.length > MAX_OUTPUT_CHARS ? next.slice(next.length - MAX_OUTPUT_CHARS) : next;
+}
+
+function runOpencode(invocation: InvocationBase & { prompt: string; signal: AbortSignal | undefined }): Promise<OpencodeResult> {
+  return new Promise((resolvePromise) => {
+    const startedAt = Date.now();
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let spawnError: string | null = null;
+    let child: ReturnType<typeof spawn> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearTimers = (): void => {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+      if (forceTimer !== undefined) clearTimeout(forceTimer);
+      timeoutTimer = undefined;
+      killTimer = undefined;
+      forceTimer = undefined;
+    };
+
+    const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      invocation.signal?.removeEventListener("abort", onAbort);
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+        // Streams may already be closed.
+      }
+      resolvePromise({
+        code,
+        signal,
+        stdout,
+        stderr,
+        timedOut,
+        aborted,
+        spawnError,
+        durationMs: Date.now() - startedAt,
+      });
+    };
+
+    const killTree = (signal: NodeJS.Signals): void => {
+      if (!child || child.pid === undefined) return;
+      try {
+        if (process.platform !== "win32") {
+          process.kill(-child.pid, signal);
+        } else {
+          child.kill(signal);
+        }
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          // Process already gone.
+        }
+      }
+    };
+
+    const onAbort = (): void => {
+      if (settled) return;
+      aborted = true;
+      killTree("SIGKILL");
+      if (forceTimer === undefined) {
+        forceTimer = setTimeout(() => finish(null, "SIGKILL"), 2000);
+      }
+    };
+
+    if (invocation.signal?.aborted) {
+      resolvePromise({
+        code: null,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        aborted: true,
+        spawnError: null,
+        durationMs: 0,
+      });
+      return;
+    }
+
+    try {
+      child = spawn(invocation.command, ["run", "--model", invocation.model, invocation.prompt], {
+        cwd: invocation.cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env },
+        detached: process.platform !== "win32",
+      });
+    } catch (error) {
+      resolvePromise({
+        code: null,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        aborted: false,
+        spawnError: errorMessage(error),
+        durationMs: Date.now() - startedAt,
+      });
+      return;
+    }
+
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout = appendCapped(stdout, chunk);
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr = appendCapped(stderr, chunk);
+    });
+    child.once("error", (error: Error) => {
+      spawnError = errorMessage(error);
+      finish(null, null);
+    });
+    child.once("close", (code, signal) => {
+      finish(code, signal);
+    });
+
+    invocation.signal?.addEventListener("abort", onAbort, { once: true });
+    if (invocation.signal?.aborted) onAbort();
+
+    timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      killTree("SIGTERM");
+      killTimer = setTimeout(() => {
+        killTree("SIGKILL");
+      }, 1000);
+      forceTimer = setTimeout(() => finish(null, "SIGKILL"), 3000);
+    }, Math.max(1, invocation.timeoutMs));
+  });
+}
+
+function stripCodeFence(text: string): string {
+  const trimmed = text.trim();
+  const match = /^```(?:json)?\s*([\s\S]*?)```$/i.exec(trimmed);
+  return match?.[1]?.trim() ?? trimmed;
+}
+
+function tryParseJson(text: string): unknown | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractBalancedJson(text: string, start: number): string | undefined {
+  const open = text[start];
+  if (open !== "{" && open !== "[") return undefined;
+  const close = open === "{" ? "}" : "]";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const ch = text[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, index + 1);
+    }
+  }
+  return undefined;
+}
+
+function parseJsonLoose(text: string): unknown | undefined {
+  const cleaned = stripCodeFence(text).trim();
+  const direct = tryParseJson(cleaned);
+  if (direct !== undefined) return direct;
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenceMatch?.[1]) {
+    const fenced = tryParseJson(fenceMatch[1]);
+    if (fenced !== undefined) return fenced;
+  }
+  for (let index = 0; index < cleaned.length; index += 1) {
+    const ch = cleaned[index];
+    if (ch !== "{" && ch !== "[") continue;
+    const candidate = extractBalancedJson(cleaned, index);
+    if (!candidate) continue;
+    const parsed = tryParseJson(candidate);
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+function tailText(text: string, max = 800): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) return trimmed;
+  return `...${trimmed.slice(trimmed.length - max)}`;
+}
+
+async function executeTask(
+  task: AnalysisTask,
+  base: InvocationBase,
+  signal: AbortSignal | undefined,
+  onProgress: ((message: string) => void) | undefined,
+): Promise<unknown> {
+  onProgress?.(`[analyze] ${task.id}: запуск opencode run (${base.model})`);
+  const result = await runOpencode({
+    command: base.command,
+    model: base.model,
+    cwd: base.cwd,
+    timeoutMs: base.timeoutMs,
+    prompt: task.prompt,
+    signal,
+  });
+
+  const logText = [
+    `task: ${task.id}`,
+    `model: ${base.model}`,
+    `timeoutMs: ${base.timeoutMs}`,
+    `durationMs: ${result.durationMs}`,
+    `exitCode: ${result.code ?? "null"}`,
+    `signal: ${result.signal ?? "null"}`,
+    `timedOut: ${result.timedOut}`,
+    `aborted: ${result.aborted}`,
+    `spawnError: ${result.spawnError ?? ""}`,
+    "--- stdout ---",
+    result.stdout,
+    "--- stderr ---",
+    result.stderr,
+    "",
+  ].join("\n");
+  try {
+    await writeFile(task.logPath, logText, "utf8");
+  } catch {
+    // Logging must never hide the real task result.
+  }
+
+  let fileRaw: string | null = null;
+  try {
+    fileRaw = await readFile(task.outputPath, "utf8");
+  } catch {
+    fileRaw = null;
+  }
+
+  let parsed: unknown;
+  let hadInvalidFile = false;
+  if (fileRaw !== null) {
+    parsed = parseJsonLoose(fileRaw);
+    if (parsed === undefined) hadInvalidFile = true;
+  }
+  if (parsed === undefined) {
+    const fromStdout = parseJsonLoose(result.stdout);
+    if (fromStdout !== undefined) parsed = fromStdout;
+  }
+
+  if (parsed !== undefined) {
+    try {
+      await writeFile(task.outputPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    } catch {
+      // The worker's own file is already present; continue.
+    }
+    onProgress?.(
+      `[analyze] ${task.id}: готово${result.timedOut ? " (ответ получен до таймаута)" : ""}`,
+    );
+    return parsed;
+  }
+
+  if (result.spawnError) {
+    throw new Error(`failed to start opencode (${base.command}): ${result.spawnError}`);
+  }
+  if (result.timedOut) {
+    throw new Error(`opencode run timed out after ${base.timeoutMs}ms for task ${task.id}`);
+  }
+  if (result.aborted) {
+    throw new Error(`opencode run was cancelled for task ${task.id}`);
+  }
+  if (result.code !== 0) {
+    const details = tailText(result.stderr) || tailText(result.stdout);
+    throw new Error(
+      `opencode run failed for task ${task.id} (exit ${result.code ?? "null"})${details ? `: ${details}` : ""}`,
+    );
+  }
+  if (hadInvalidFile) {
+    throw new Error(`worker ${task.id} wrote invalid JSON to ${task.outputRel}`);
+  }
+  throw new Error(`worker ${task.id} did not write ${task.outputRel}`);
+}
+
+async function runAnalysisTasks(
+  tasks: readonly AnalysisTask[],
+  base: InvocationBase,
+  concurrency: number,
+  onProgress: ((message: string) => void) | undefined,
+): Promise<unknown[]> {
+  const controller = new AbortController();
+  const results: unknown[] = new Array(tasks.length);
+  let nextIndex = 0;
+  let firstError: unknown;
+  const workerCount = Math.max(1, Math.min(concurrency, tasks.length));
+
+  const worker = async (): Promise<void> => {
+    while (!controller.signal.aborted) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= tasks.length) return;
+      const task = tasks[index]!;
+      try {
+        results[index] = await executeTask(task, base, controller.signal, onProgress);
+      } catch (error) {
+        if (firstError === undefined) {
+          firstError = error;
+          controller.abort();
+        }
+        return;
+      }
+    }
+  };
+
+  const workers: Array<Promise<void>> = [];
+  for (let index = 0; index < workerCount; index += 1) workers.push(worker());
+  await Promise.all(workers);
+  if (firstError !== undefined) throw firstError;
+  return results;
+}
+
+function requiredString(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value.trim().length === 0 || value.length > maxLength) return undefined;
+  return value;
+}
+
+function truncateString(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxLength);
+}
+
+function optionalString(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value.length > maxLength) return undefined;
+  return value;
+}
+
+function optInteger(value: unknown, min: number, max: number): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+    ? value
+    : undefined;
+}
+
+function optNumber(value: unknown, min: number, max: number): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max
+    ? value
+    : undefined;
+}
+
+function normalizeTarget(raw: unknown): JsonObject | undefined {
+  if (!isObject(raw)) return undefined;
+  const testId = requiredString(raw.testId, 256);
+  if (testId !== undefined) return { testId };
+  const role = requiredString(raw.role, 64);
+  const name = requiredString(raw.name, 500);
+  if (role !== undefined && name !== undefined) return { role, name };
+  const label = requiredString(raw.label, 500);
+  if (label !== undefined) return { label };
+  const text = requiredString(raw.text, 2000);
+  if (text !== undefined) {
+    const target: JsonObject = { text };
+    const nth = optInteger(raw.nth, 0, 10000);
+    if (nth !== undefined) target.nth = nth;
+    return target;
+  }
+  return undefined;
+}
+
+function normalizeChecks(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const allowed = new Set(["no-horizontal-overflow", "within-viewport", "tap-target-size"]);
+  const checks: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && allowed.has(item) && !checks.includes(item)) {
+      checks.push(item);
+    }
+  }
+  return checks.length > 0 ? checks.slice(0, 3) : undefined;
+}
+
+function normalizeStep(raw: unknown): JsonObject | undefined {
+  if (!isObject(raw) || typeof raw.action !== "string") return undefined;
+  const action = raw.action;
+  switch (action) {
+    case "goto": {
+      const url = requiredString(raw.url, 2048);
+      return url === undefined ? undefined : { action, url };
+    }
+    case "reload":
+      return { action };
+    case "setStorage": {
+      const area = raw.area === "local" || raw.area === "session" ? raw.area : undefined;
+      const key = requiredString(raw.key, 512);
+      if (area === undefined || key === undefined) return undefined;
+      const value = typeof raw.value === "string" ? raw.value.slice(0, 100000) : "";
+      return { action, area, key, value };
+    }
+    case "tap": {
+      const target = normalizeTarget(raw.target);
+      return target === undefined ? undefined : { action, target };
+    }
+    case "fill": {
+      const target = normalizeTarget(raw.target);
+      if (target === undefined) return undefined;
+      if (typeof raw.value !== "string") return undefined;
+      return { action, target, value: raw.value.slice(0, 100000) };
+    }
+    case "select": {
+      const target = normalizeTarget(raw.target);
+      if (target === undefined) return undefined;
+      if (typeof raw.value === "string") return { action, target, value: raw.value };
+      if (Array.isArray(raw.value)) {
+        const values = raw.value.filter((item): item is string => typeof item === "string").slice(0, 100);
+        if (values.length === 0) return undefined;
+        return { action, target, value: values };
+      }
+      return undefined;
+    }
+    case "scrollTo": {
+      const target = normalizeTarget(raw.target);
+      if (target === undefined) return undefined;
+      const block =
+        raw.block === "start" || raw.block === "center" || raw.block === "end" || raw.block === "nearest"
+          ? raw.block
+          : undefined;
+      const step: JsonObject = { action, target };
+      if (block !== undefined) step.block = block;
+      return step;
+    }
+    case "pressKey": {
+      const key = requiredString(raw.key, 64);
+      if (key === undefined) return undefined;
+      const step: JsonObject = { action, key };
+      const target = normalizeTarget(raw.target);
+      if (target !== undefined) step.target = target;
+      return step;
+    }
+    case "waitFor": {
+      const target = normalizeTarget(raw.target);
+      if (target === undefined) return undefined;
+      const step: JsonObject = { action, target };
+      if (raw.state === "visible" || raw.state === "hidden" || raw.state === "attached" || raw.state === "detached") {
+        step.state = raw.state;
+      }
+      const timeoutMs = optInteger(raw.timeoutMs, 0, 600000);
+      if (timeoutMs !== undefined) step.timeoutMs = timeoutMs;
+      return step;
+    }
+    case "assertVisible":
+    case "assertHidden": {
+      const target = normalizeTarget(raw.target);
+      if (target === undefined) return undefined;
+      const step: JsonObject = { action, target };
+      const timeoutMs = optInteger(raw.timeoutMs, 0, 600000);
+      if (timeoutMs !== undefined) step.timeoutMs = timeoutMs;
+      return step;
+    }
+    case "assertText": {
+      const target = normalizeTarget(raw.target);
+      if (target === undefined || typeof raw.text !== "string") return undefined;
+      const step: JsonObject = { action, target, text: raw.text.slice(0, 10000) };
+      if (typeof raw.exact === "boolean") step.exact = raw.exact;
+      const timeoutMs = optInteger(raw.timeoutMs, 0, 600000);
+      if (timeoutMs !== undefined) step.timeoutMs = timeoutMs;
+      return step;
+    }
+    case "checkLayout": {
+      const step: JsonObject = { action };
+      const target = normalizeTarget(raw.target);
+      if (target !== undefined) step.target = target;
+      const checks = normalizeChecks(raw.checks);
+      if (checks !== undefined) step.checks = checks;
+      const maxLoadingMs = optInteger(raw.maxLoadingMs, 0, 120000);
+      if (maxLoadingMs !== undefined) step.maxLoadingMs = maxLoadingMs;
+      return step;
+    }
+    case "screenshot": {
+      const rawName = truncateString(raw.name, 120);
+      const name =
+        rawName !== undefined && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawName) ? rawName : "screenshot";
+      const step: JsonObject = { action, name };
+      const target = normalizeTarget(raw.target);
+      if (target !== undefined) step.target = target;
+      if (typeof raw.fullPage === "boolean") step.fullPage = raw.fullPage;
+      if (Array.isArray(raw.maskTargets)) {
+        const masks: unknown[] = [];
+        for (const item of raw.maskTargets.slice(0, 64)) {
+          if (typeof item === "string") {
+            const maskString = requiredString(item, 512);
+            if (maskString !== undefined) masks.push(maskString);
+          } else {
+            const maskTarget = normalizeTarget(item);
+            if (maskTarget !== undefined) masks.push(maskTarget);
+          }
+        }
+        if (masks.length > 0) step.maskTargets = masks;
+      }
+      const maxDiffRatio = optNumber(raw.maxDiffRatio, 0, 1);
+      if (maxDiffRatio !== undefined) step.maxDiffRatio = maxDiffRatio;
+      const pixelThreshold = optNumber(raw.pixelThreshold, 0, 1);
+      if (pixelThreshold !== undefined) step.pixelThreshold = pixelThreshold;
+      return step;
+    }
+    case "checkMotion": {
+      const step: JsonObject = { action };
+      const target = normalizeTarget(raw.target);
+      if (target !== undefined) step.target = target;
+      if (raw.trigger === "auto" || raw.trigger === "none" || raw.trigger === "tap" || raw.trigger === "hover" || raw.trigger === "focus") {
+        step.trigger = raw.trigger;
+      }
+      const triggerTarget = normalizeTarget(raw.triggerTarget);
+      if (triggerTarget !== undefined) step.triggerTarget = triggerTarget;
+      const property = requiredString(raw.property, 64);
+      if (property !== undefined) step.property = property;
+      const sampleAtRatio = optNumber(raw.sampleAtRatio, 0, 1);
+      if (sampleAtRatio !== undefined) step.sampleAtRatio = sampleAtRatio;
+      const durationMs = optInteger(raw.durationMs, 1, 60000);
+      if (durationMs !== undefined) step.durationMs = durationMs;
+      const maxFrameMs = optInteger(raw.maxFrameMs, 1, 60000);
+      if (maxFrameMs !== undefined) step.maxFrameMs = maxFrameMs;
+      const maxHorizontalDriftPx = optNumber(raw.maxHorizontalDriftPx, 0, 1000);
+      if (maxHorizontalDriftPx !== undefined) step.maxHorizontalDriftPx = maxHorizontalDriftPx;
+      if (typeof raw.captureMidframe === "boolean") step.captureMidframe = raw.captureMidframe;
+      return step;
+    }
+    case "checkReducedMotion": {
+      const step: JsonObject = { action };
+      const target = normalizeTarget(raw.target);
+      if (target !== undefined) step.target = target;
+      const maxDurationMs = optInteger(raw.maxDurationMs, 0, 60000);
+      if (maxDurationMs !== undefined) step.maxDurationMs = maxDurationMs;
+      return step;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function normalizeSteps(raw: unknown): JsonObject[] {
+  if (!Array.isArray(raw)) return [];
+  const steps: JsonObject[] = [];
+  for (const item of raw) {
+    const step = normalizeStep(item);
+    if (step !== undefined) steps.push(step);
+    if (steps.length >= 500) break;
+  }
+  return steps;
+}
+
+function sanitizeFlowId(raw: unknown, index: number, used: Set<string>): string {
+  let base =
+    typeof raw === "string"
+      ? raw
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, "-")
+          .replace(/^[^a-z]+/, "")
+          .replace(/[-_.]{2,}/g, "-")
+          .replace(/[-_.]+$/g, "")
+      : "";
+  if (base.length > 64) base = base.slice(0, 64).replace(/[-_.]+$/g, "");
+  if (!FLOW_ID_RE.test(base)) base = `flow-${index + 1}`;
+  let id = base;
+  let counter = 2;
+  while (used.has(id)) {
+    const suffix = `-${counter}`;
+    const head = base.slice(0, Math.max(1, 64 - suffix.length)).replace(/[-_.]+$/g, "");
+    id = `${head}${suffix}`;
+    if (!FLOW_ID_RE.test(id)) id = `flow-${index + 1}-${counter}`;
+    counter += 1;
+  }
+  used.add(id);
+  return id;
+}
+
+interface RouteInfo {
+  path: string;
+  name?: string;
+  description?: string;
+}
+
+function extractRoutes(stack: JsonObject): RouteInfo[] {
+  const raw = Array.isArray(stack.routes) ? stack.routes : [];
+  const routes: RouteInfo[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const path = requiredString(item, 2048);
+      if (path !== undefined) routes.push({ path });
+      continue;
+    }
+    if (!isObject(item)) continue;
+    const path = requiredString(item.path ?? item.url ?? item.route, 2048);
+    if (path === undefined) continue;
+    const route: RouteInfo = { path };
+    const name = truncateString(item.name, 160);
+    if (name !== undefined) route.name = name;
+    const description = truncateString(item.description, 500);
+    if (description !== undefined) route.description = description;
+    routes.push(route);
+    if (routes.length >= 200) break;
+  }
+  return routes;
+}
+
+function normalizeFlowsPayload(payload: unknown): { flows: JsonObject[]; topSteps: JsonObject[] } {
+  const rawFlows = Array.isArray(payload)
+    ? payload
+    : isObject(payload) && Array.isArray(payload.flows)
+      ? payload.flows
+      : [];
+  const rawTop =
+    isObject(payload) && Array.isArray(payload.steps)
+      ? payload.steps
+      : isObject(payload) && Array.isArray(payload.topLevelSteps)
+        ? payload.topLevelSteps
+        : [];
+
+  const usedIds = new Set<string>();
+  const flows: JsonObject[] = [];
+  for (let index = 0; index < rawFlows.length && flows.length < 100; index += 1) {
+    const item = rawFlows[index];
+    if (!isObject(item)) continue;
+    const steps = normalizeSteps(item.steps);
+    if (steps.length === 0) continue;
+    const flow: JsonObject = {
+      id: sanitizeFlowId(item.id, index, usedIds),
+      steps,
+    };
+    const name = truncateString(item.name, 160);
+    if (name !== undefined) flow.name = name;
+    const description = truncateString(item.description, 1000);
+    if (description !== undefined) flow.description = description;
+    flows.push(flow);
+  }
+
+  return { flows, topSteps: normalizeSteps(rawTop) };
+}
+
+function normalizeSelectorsPayload(payload: unknown): {
+  testIds: string[];
+  missing: MissingTestId[];
+  rolesCount: number;
+} {
+  const obj = isObject(payload) ? payload : {};
+  const testIdsSource = Array.isArray(obj.testIds)
+    ? obj.testIds
+    : Array.isArray(obj.testids)
+      ? obj.testids
+      : [];
+  const testIds: string[] = [];
+  for (const item of testIdsSource) {
+    if (typeof item !== "string") continue;
+    const value = item.trim();
+    if (value && !testIds.includes(value)) testIds.push(value);
+  }
+
+  const missingSource = Array.isArray(obj.missingTestIds)
+    ? obj.missingTestIds
+    : Array.isArray(obj.missingTestids)
+      ? obj.missingTestids
+      : Array.isArray(obj.missing)
+        ? obj.missing
+        : [];
+  const missing: MissingTestId[] = [];
+  const seen = new Set<string>();
+  for (const item of missingSource) {
+    let entry: MissingTestId | undefined;
+    if (typeof item === "string" && item.trim()) {
+      entry = { suggestedTestId: item.trim().slice(0, 256) };
+    } else if (isObject(item)) {
+      const suggested = truncateString(item.suggestedTestId ?? item.testId ?? item.id ?? item.suggested, 256);
+      const screen = truncateString(item.screen ?? item.route ?? item.page ?? item.path, 256);
+      const element = truncateString(item.element ?? item.control ?? item.description ?? item.name, 500);
+      const reason = truncateString(item.reason ?? item.why, 500);
+      if (suggested !== undefined || element !== undefined) {
+        entry = {};
+        if (suggested !== undefined) entry.suggestedTestId = suggested;
+        if (screen !== undefined) entry.screen = screen;
+        if (element !== undefined) entry.element = element;
+        if (reason !== undefined) entry.reason = reason;
+      }
+    }
+    if (entry === undefined) continue;
+    const key = `${entry.suggestedTestId ?? ""}|${entry.screen ?? ""}|${entry.element ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    missing.push(entry);
+  }
+
+  return {
+    testIds,
+    missing,
+    rolesCount: Array.isArray(obj.roles) ? obj.roles.length : 0,
+  };
+}
+
+function normalizeAllowHosts(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const hosts: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    if (item.length < 1 || item.length > 253 || !ALLOWED_HOST_RE.test(item)) continue;
+    hosts.push(item);
+    if (hosts.length >= 256) break;
+  }
+  return hosts;
+}
+
+function normalizeMockRoutes(raw: unknown): JsonObject[] {
+  if (!Array.isArray(raw)) return [];
+  const methods = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+  const routes: JsonObject[] = [];
+  for (const item of raw) {
+    if (!isObject(item)) continue;
+    const url = requiredString(item.url, 2048);
+    if (url === undefined) continue;
+    const methodRaw = typeof item.method === "string" ? item.method.toUpperCase() : "GET";
+    const method = methods.has(methodRaw) ? methodRaw : "GET";
+    const status = optInteger(item.status, 100, 599) ?? 200;
+    const route: JsonObject = { url, method, status };
+    if (isObject(item.headers)) {
+      const headers: Record<string, string> = {};
+      for (const [key, value] of Object.entries(item.headers)) {
+        if (typeof value === "string") headers[key] = value;
+      }
+      if (Object.keys(headers).length > 0) route.headers = headers;
+    }
+    if (item.body !== undefined) route.body = item.body;
+    const delayMs = optInteger(item.delayMs, 0, 60000);
+    if (delayMs !== undefined) route.delayMs = delayMs;
+    routes.push(route);
+    if (routes.length >= 256) break;
+  }
+  return routes;
+}
+
+function extractGlobalChecks(schema: JsonObject): JsonObject {
+  const props = readPath(schema, ["properties", "globalChecks", "properties"]);
+  const checks: JsonObject = {};
+  if (isObject(props)) {
+    for (const [key, definition] of Object.entries(props)) {
+      const defaultValue = readPath(definition, ["default"]);
+      if (typeof defaultValue === "boolean") checks[key] = defaultValue;
+      else if (typeof defaultValue === "number" && Number.isInteger(defaultValue)) checks[key] = defaultValue;
+    }
+  }
+  if (Object.keys(checks).length > 0) return checks;
+  return {
+    consoleErrors: true,
+    pageErrors: true,
+    failedRequests: true,
+    brokenImages: true,
+    horizontalOverflow: true,
+    minTapTargetPx: 44,
+  };
+}
+
+function pickOne(values: readonly string[], preferred: string, fallback: string): string {
+  if (values.includes(preferred)) return preferred;
+  return values[0] ?? fallback;
+}
+
+function normalizeStackPayload(payload: unknown): JsonObject {
+  const root = isObject(payload) ? payload : {};
+  const nested = isObject(root.target) ? root.target : {};
+  return { ...root, ...(Object.keys(nested).length > 0 ? nested : {}) };
+}
+
+interface AssembledPlan {
+  plan: JsonObject;
+  missingTestIds: MissingTestId[];
+  stats: { routes: number; api: number; testIds: number; flows: number; steps: number };
+}
+
+function assemblePlan(schema: JsonObject, stackPayload: unknown, selectorsPayload: unknown, flowsPayload: unknown): AssembledPlan {
+  const stack = normalizeStackPayload(stackPayload);
+  const selectors = normalizeSelectorsPayload(selectorsPayload);
+  const routes = extractRoutes(stack);
+
+  const targetTypes = stringEnum(schema, ["properties", "target", "properties", "type", "enum"]);
+  const requestedTarget = truncateString(stack.targetType ?? stack.type, 64);
+  const targetType =
+    requestedTarget !== undefined && targetTypes.includes(requestedTarget)
+      ? requestedTarget
+      : pickOne(targetTypes, "web-url", "web-url");
+  const baseUrl = requiredString(stack.baseUrl, 2048) ?? "http://127.0.0.1:4173";
+  const allowHosts = normalizeAllowHosts(stack.allowHosts);
+  const mockRoutes = normalizeMockRoutes(stack.mockRoutes);
+  const target: JsonObject = { type: targetType, baseUrl, allowHosts, mockRoutes };
+  const serverCommand = requiredString(stack.serverCommand, 2048);
+  if (serverCommand !== undefined) target.serverCommand = serverCommand;
+  const rootSelector = requiredString(stack.rootSelector, 512);
+  if (rootSelector !== undefined) target.rootSelector = rootSelector;
+  if (typeof stack.blockExternal === "boolean") target.blockExternal = stack.blockExternal;
+
+  const classEnum = stringEnum(schema, ["properties", "devices", "properties", "classes", "items", "enum"]);
+  const deviceClass = classEnum.includes("all") ? "all" : pickOne(classEnum, "desktop", "all");
+  const deviceOrientationEnum = stringEnum(schema, ["properties", "devices", "properties", "orientation", "enum"]);
+  const deviceOrientation = pickOne(deviceOrientationEnum, "portrait", "portrait");
+
+  const colorEnum = stringEnum(schema, ["properties", "matrix", "properties", "colorScheme", "items", "enum"]);
+  const colorSchemes = colorEnum.includes("light")
+    ? ["light", "dark"].filter((value) => colorEnum.includes(value))
+    : colorEnum.slice(0, 1);
+  if (colorSchemes.length === 0) colorSchemes.push("light");
+
+  const motionEnum = stringEnum(schema, ["properties", "matrix", "properties", "reducedMotion", "items", "enum"]);
+  const matrixOrientationEnum = stringEnum(schema, ["properties", "matrix", "properties", "orientation", "items", "enum"]);
+  const networkEnum = stringEnum(schema, ["properties", "matrix", "properties", "network", "items", "enum"]);
+  const dataStateEnum = stringEnum(schema, ["properties", "matrix", "properties", "dataStates", "items", "enum"]);
+
+  const matrix: JsonObject = {
+    colorScheme: colorSchemes,
+    reducedMotion: [pickOne(motionEnum, "no-preference", "no-preference")],
+    orientation: [pickOne(matrixOrientationEnum, "portrait", "portrait")],
+    network: [pickOne(networkEnum, "online", "online")],
+    cpuThrottle: [1],
+    dataStates: [pickOne(dataStateEnum, "default", "default")],
+  };
+
+  const normalizedFlows = normalizeFlowsPayload(flowsPayload);
+  const fallbackRoute = routes.find((route) => route.path.startsWith("/"))?.path ?? "/";
+  const fallbackSteps: JsonObject[] = [
+    { action: "goto", url: fallbackRoute },
+    { action: "checkLayout", checks: ["no-horizontal-overflow"] },
+  ];
+
+  let flows = normalizedFlows.flows;
+  let topSteps = normalizedFlows.topSteps;
+  if (flows.length === 0) {
+    if (topSteps.length === 0) topSteps = fallbackSteps;
+    flows = [
+      {
+        id: "main-flow",
+        name: "Main flow",
+        description: "Основной сценарий",
+        steps: topSteps.slice(0, 500),
+      },
+    ];
+  } else if (topSteps.length === 0) {
+    topSteps = flows[0]!.steps as JsonObject[];
+  }
+
+  const schemaVersionRaw = readPath(schema, ["properties", "schemaVersion", "const"]);
+  const schemaVersion = typeof schemaVersionRaw === "number" ? schemaVersionRaw : 1;
+
+  const plan: JsonObject = {
+    schemaVersion,
+    target,
+    devices: { classes: [deviceClass], orientation: deviceOrientation },
+    modules: { enabled: [], disabled: [] },
+    matrix,
+    globalChecks: extractGlobalChecks(schema),
+    ignoreConsolePatterns: [],
+    steps: topSteps.slice(0, 500),
+    flows,
+  };
+
+  return {
+    plan,
+    missingTestIds: selectors.missing,
+    stats: {
+      routes: routes.length,
+      api: Array.isArray(stack.api) ? stack.api.length : 0,
+      testIds: selectors.testIds.length,
+      flows: flows.length,
+      steps: topSteps.length,
+    },
+  };
+}
+
+function validatePlanObject(data: unknown): ValidationOutcome {
+  const parsed = TestPlanSchema.safeParse(data);
+  if (parsed.success) {
+    return { ok: true, data: parsed.data, errors: [] };
+  }
+  const errors = parsed.error.issues.map((issue) => {
+    const issuePath = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
+    return `${issuePath}: ${issue.message}`;
+  });
+  return { ok: false, data: undefined, errors };
+}
+
+async function validatePlanFile(planPath: string): Promise<ValidationOutcome> {
+  let raw: string;
+  try {
+    raw = await readFile(planPath, "utf8");
+  } catch (error) {
+    return { ok: false, data: undefined, errors: [`(root): cannot read ${PLAN_REL}: ${errorMessage(error)}`] };
+  }
+  const parsed = tryParseJson(raw);
+  if (parsed === undefined) {
+    return { ok: false, data: undefined, errors: [`(root): invalid JSON in ${PLAN_REL}`] };
+  }
+  return validatePlanObject(parsed);
+}
+
+export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeResult> {
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const model = options.model ?? ANALYZE_DEFAULT_MODEL;
+  const concurrency = options.concurrency ?? ANALYZE_DEFAULT_CONCURRENCY;
+  const maxFixAttempts = options.maxFixAttempts ?? ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS;
+  const keepTmp = options.keepTmp ?? false;
+  const dryRun = options.dryRun ?? false;
+  const timeoutMs = resolveTimeoutMs(options);
+  const onProgress = options.onProgress;
+  const schemaPath = resolve(cwd, SCHEMA_REL);
+  const planPath = resolve(cwd, PLAN_REL);
+  const tmpDir = resolve(cwd, TMP_REL);
+
+  if (dryRun) {
+    let actions = [...DEFAULT_ACTIONS];
+    try {
+      const schemaRaw = await readFile(schemaPath, "utf8");
+      const schemaParsed = tryParseJson(schemaRaw);
+      if (isObject(schemaParsed)) actions = extractAllowedActions(schemaParsed);
+    } catch {
+      // Dry-run stays read-only and tolerates a missing schema.
+    }
+    const tasks = buildTaskDefinitions(cwd, actions);
+    return {
+      dryRun: true,
+      model,
+      concurrency,
+      maxFixAttempts,
+      keepTmp,
+      timeoutMs,
+      tmpDirRel: TMP_REL,
+      planPathRel: PLAN_REL,
+      planPath,
+      tasks: tasks.map((task) => ({ id: task.id, outputPathRel: task.outputRel })),
+      validated: false,
+      validationAttempts: 0,
+      fixAttemptsUsed: 0,
+      steps: 0,
+      flows: 0,
+      missingTestIds: [],
+      stats: { routes: 0, api: 0, testIds: 0, flows: 0, steps: 0 },
+      tmpRemoved: false,
+    };
+  }
+
+  let schemaRaw: string;
+  try {
+    schemaRaw = await readFile(schemaPath, "utf8");
+  } catch (error) {
+    throw new RunnerConfigError(
+      `cannot read ${SCHEMA_REL}: ${errorMessage(error)} (run qa init or qa export-schema --out qa/)`,
+    );
+  }
+  const schemaParsed = tryParseJson(schemaRaw);
+  if (!isObject(schemaParsed)) {
+    throw new RunnerConfigError(`${SCHEMA_REL} does not contain a valid JSON schema object`);
+  }
+  const schema = schemaParsed;
+  const allowedActions = extractAllowedActions(schema);
+  const tasks = buildTaskDefinitions(cwd, allowedActions);
+  const base: InvocationBase = {
+    command: resolveOpencodeCommand(options),
+    model,
+    cwd,
+    timeoutMs,
+  };
+
+  let tmpRemoved = false;
+  let outcome: AnalyzeResult | undefined;
+  try {
+    await rm(tmpDir, { recursive: true, force: true });
+    await mkdir(tmpDir, { recursive: true });
+    onProgress?.(
+      `[analyze] ${tasks.length} изолированные задачи, concurrency=${Math.max(1, Math.min(concurrency, tasks.length))}, model=${model}, timeout=${timeoutMs}ms`,
+    );
+
+    const results = await runAnalysisTasks(tasks, base, concurrency, onProgress);
+    const assembled = assemblePlan(schema, results[0], results[1], results[2]);
+    await writeFile(planPath, `${JSON.stringify(assembled.plan, null, 2)}\n`, "utf8");
+
+    let validation = await validatePlanFile(planPath);
+    let fixAttemptsUsed = 0;
+    while (!validation.ok && fixAttemptsUsed < maxFixAttempts) {
+      fixAttemptsUsed += 1;
+      const errorText = validation.errors.join("\n");
+      onProgress?.(
+        `[analyze] qa validate: ошибка, точечное исправление ${fixAttemptsUsed}/${maxFixAttempts}`,
+      );
+      const fixPrompt = [
+        `qa validate failed for ${PLAN_REL}. Fix this file using only this validator error:`,
+        errorText,
+      ].join("\n");
+      const fixResult = await runOpencode({
+        command: base.command,
+        model: base.model,
+        cwd: base.cwd,
+        timeoutMs: base.timeoutMs,
+        prompt: fixPrompt,
+        signal: undefined,
+      });
+      const fixLog = [
+        `fix attempt: ${fixAttemptsUsed}/${maxFixAttempts}`,
+        `model: ${base.model}`,
+        `timeoutMs: ${base.timeoutMs}`,
+        `durationMs: ${fixResult.durationMs}`,
+        `exitCode: ${fixResult.code ?? "null"}`,
+        `timedOut: ${fixResult.timedOut}`,
+        `spawnError: ${fixResult.spawnError ?? ""}`,
+        "--- prompt ---",
+        fixPrompt,
+        "--- stdout ---",
+        fixResult.stdout,
+        "--- stderr ---",
+        fixResult.stderr,
+        "",
+      ].join("\n");
+      try {
+        await writeFile(resolve(tmpDir, `fix-${fixAttemptsUsed}.log`), fixLog, "utf8");
+      } catch {
+        // Ignore log write failures.
+      }
+
+      validation = await validatePlanFile(planPath);
+      if (!validation.ok) {
+        const fromStdout = parseJsonLoose(fixResult.stdout);
+        if (fromStdout !== undefined) {
+          const stdoutValidation = validatePlanObject(fromStdout);
+          if (stdoutValidation.ok) {
+            await writeFile(planPath, `${JSON.stringify(fromStdout, null, 2)}\n`, "utf8");
+            validation = stdoutValidation;
+          }
+        }
+      }
+    }
+
+    if (!validation.ok) {
+      const details = validation.errors.slice(0, 20).join("\n");
+      throw new RunnerConfigError(
+        `${PLAN_REL} is invalid after ${fixAttemptsUsed} fix attempt(s):\n${details}`,
+      );
+    }
+
+    const finalData = validation.data;
+    const finalObj = isObject(finalData) ? finalData : {};
+    const finalSteps = Array.isArray(finalObj.steps) ? finalObj.steps.length : assembled.stats.steps;
+    const finalFlows = Array.isArray(finalObj.flows) ? finalObj.flows.length : assembled.stats.flows;
+
+    outcome = {
+      dryRun: false,
+      model,
+      concurrency,
+      maxFixAttempts,
+      keepTmp,
+      timeoutMs,
+      tmpDirRel: TMP_REL,
+      planPathRel: PLAN_REL,
+      planPath,
+      tasks: tasks.map((task) => ({ id: task.id, outputPathRel: task.outputRel })),
+      validated: true,
+      validationAttempts: 1 + fixAttemptsUsed,
+      fixAttemptsUsed,
+      steps: finalSteps,
+      flows: finalFlows,
+      missingTestIds: assembled.missingTestIds,
+      stats: {
+        ...assembled.stats,
+        flows: finalFlows,
+        steps: finalSteps,
+      },
+      tmpRemoved: false,
+    };
+  } finally {
+    if (!keepTmp) {
+      try {
+        await rm(tmpDir, { recursive: true, force: true });
+        tmpRemoved = true;
+      } catch {
+        tmpRemoved = false;
+      }
+    }
+  }
+
+  if (outcome !== undefined) outcome.tmpRemoved = tmpRemoved;
+  return outcome!;
+}

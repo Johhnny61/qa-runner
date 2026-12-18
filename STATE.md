@@ -1,4 +1,13 @@
-# qa-runner — STATE (Часть 7 — интерактивный мастер)
+# qa-runner — STATE (Часть 8 — интерактивный мастер qa analyze)
+
+## Статус (Часть 8 — готова)
+- Интерактивный мастер `qa analyze` реализован в `src/wizard.ts` (`runAnalyzeWizard`, `promptAnalyzeNextAction`) и `src/analyze.ts` (`parseAnalyzeArgs`, `listOpencodeModels`, `parseOpencodeModels`) на встроенном Node readline/raw-mode; новых npm-зависимостей нет.
+- Запуск: явно `--wizard`/`-i`; автоматически при голом `qa analyze` без флагов в TTY. `--no-interactive` запрещает мастер; в не-TTY или при передаче флагов (`--model`, `--concurrency`, `--max-fix-attempts`, `--dry-run`, `--keep-tmp`) мастер не запускается. Esc/Ctrl+C в мастере — отмена с кодом 2.
+- Модели: вызов `opencode models` (учитывает `QA_OPENCODE_BIN`) с таймаутом до 5 сек (`ANALYZE_MODELS_TIMEOUT_MS = 5000`), парсинг ID моделей (ANSI снимается), `opencode/deepseek-v4.1-flash-free` всегда первым и выбран по умолчанию. При ошибке, таймауте или пустом выводе — fallback на модель по умолчанию и ручной ввод `<provider/model>` с валидацией.
+- Пункты меню: выбор модели (список + ручной ввод), `--concurrency` (1/2/4), `--max-fix-attempts` (0/1/2/3), режим (обычный / `--dry-run`), `--keep-tmp` (да/нет). После успешного обычного анализа в TTY предлагается следующее действие: выйти, `qa validate` (`qa/test-plan.json`) или `qa run --preset fast`.
+- Обратная совместимость: существующие флаги `qa analyze` и коды выхода 0/1/2 сохранены; добавлены `--wizard`, `-i`, `--no-interactive`; обновлены `qa analyze --help`, основной `qa --help`.
+- Документация: `docs/USER_GUIDE.md` дополнен разделом «Интерактивный мастер qa analyze», командой в общем списке, таблицей опций `qa analyze` и примерами.
+- Проверки: `npm run build` — exit 0; все 3 теста в `tests/` (`npx tsx --test tests/usability.test.ts tests/reporters.test.ts tests/modules.test.ts`) — exit 0; non-TTY `qa analyze --no-interactive --dry-run` — exit 0 без мастера; non-TTY `qa analyze --wizard --dry-run` — предупреждение и dry-run exit 0; TTY-проверки через pty: мастер dry-run — exit 0, Esc — exit 2, fallback без opencode — предупреждение + дефолт/ручной ввод, ручной ввод модели — exit 0, полный анализ с fake opencode + выбор `qa validate` — exit 0 и валидный `qa/test-plan.json`; таймаут `listOpencodeModels` срабатывает при лимите 150 мс.
 
 ## Статус (Часть 7 — готова)
 - Интерактивный мастер `qa run` реализован в `src/wizard.ts` на встроенном Node readline/raw-mode; новых npm-зависимостей нет.

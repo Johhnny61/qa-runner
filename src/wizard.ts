@@ -1,4 +1,10 @@
 import { createInterface, emitKeypressEvents } from "node:readline";
+import {
+  ANALYZE_DEFAULT_CONCURRENCY,
+  ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
+  ANALYZE_DEFAULT_MODEL,
+  listOpencodeModels,
+} from "./analyze.js";
 import type { DeviceSelector, Orientation } from "./contracts/schema.js";
 import {
   detectProject,
@@ -32,6 +38,24 @@ export interface WizardResult {
   readonly config: QaProjectConfig;
   readonly save: boolean;
 }
+
+export interface AnalyzeWizardDefaults {
+  readonly model?: string;
+  readonly concurrency?: number;
+  readonly maxFixAttempts?: number;
+  readonly dryRun?: boolean;
+  readonly keepTmp?: boolean;
+}
+
+export interface AnalyzeWizardResult {
+  readonly model: string;
+  readonly concurrency: number;
+  readonly maxFixAttempts: number;
+  readonly dryRun: boolean;
+  readonly keepTmp: boolean;
+}
+
+export type AnalyzeNextAction = "exit" | "validate" | "run-fast";
 
 export class WizardCancelledError extends Error {
   constructor() {
@@ -290,6 +314,20 @@ async function askUrl(question: string, defaultValue: string): Promise<string> {
   }
 }
 
+async function askModel(question: string, defaultValue: string): Promise<string> {
+  for (;;) {
+    const value = await askText(question, defaultValue);
+    if (/^\S+\/\S+$/.test(value)) return value;
+    console.log(`  ${RED}Нужен формат <provider/model>, например ${ANALYZE_DEFAULT_MODEL}${RESET}`);
+  }
+}
+
+function pickIndex(values: readonly string[], preferred: string | undefined, fallback: string): number {
+  const index = preferred !== undefined ? values.indexOf(preferred) : -1;
+  if (index >= 0) return index;
+  return Math.max(0, values.indexOf(fallback));
+}
+
 function initialDevices(config: QaProjectConfig | undefined): string[] {
   const selectors = config?.devices;
   if (!selectors || selectors.length === 0) return ["all"];
@@ -430,4 +468,125 @@ export async function runWizard(options: {
       `${explore ? ", explore" : ""}${headed ? ", headed" : ""}${recordAll ? ", record-all" : ""}`,
   );
   return { config: result, save };
+}
+
+/** Interactive qa analyze wizard. The caller decides whether TTY/flag conditions allow it. */
+export async function runAnalyzeWizard(options: {
+  readonly cwd: string;
+  readonly defaults?: AnalyzeWizardDefaults;
+  readonly opencodeBin?: string;
+}): Promise<AnalyzeWizardResult> {
+  const { cwd, defaults } = options;
+  console.log("");
+  console.log(`${BOLD}Мастер qa analyze${RESET} ${DIM}(Esc или Ctrl+C — отмена)${RESET}`);
+  console.log("");
+  console.log(`${DIM}Получаю список моделей: opencode models…${RESET}`);
+  const listed = await listOpencodeModels({
+    cwd,
+    ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
+  });
+  if (listed.fallback) {
+    const reason = listed.error ? ` (${listed.error})` : "";
+    console.log(
+      `${DIM}Список моделей недоступен${reason}: доступны модель по умолчанию и ручной ввод.${RESET}`,
+    );
+  }
+
+  const manualModelValue = "__manual_model__";
+  const modelOptions: Option[] = listed.models.map((id) => ({
+    value: id,
+    label: id === ANALYZE_DEFAULT_MODEL ? `${id} — по умолчанию` : id,
+  }));
+  modelOptions.push({
+    value: manualModelValue,
+    label: "ввести модель вручную (<provider/model>)",
+  });
+  const initialModel = defaults?.model ?? ANALYZE_DEFAULT_MODEL;
+  const modelIndex = Math.max(
+    0,
+    modelOptions.findIndex((option) => option.value === initialModel),
+  );
+  let model = await selectOne("Модель", modelOptions, modelIndex);
+  if (model === manualModelValue) {
+    model = await askModel("Модель (<provider/model>)", initialModel);
+  }
+
+  const concurrencyValues = ["1", "2", "4"] as const;
+  const concurrency = Number(
+    await selectOne(
+      "Concurrency (--concurrency)",
+      concurrencyValues.map((value) => ({
+        value,
+        label:
+          Number(value) === ANALYZE_DEFAULT_CONCURRENCY ? `${value} — по умолчанию` : value,
+      })),
+      pickIndex(
+        concurrencyValues,
+        String(defaults?.concurrency ?? ANALYZE_DEFAULT_CONCURRENCY),
+        String(ANALYZE_DEFAULT_CONCURRENCY),
+      ),
+    ),
+  );
+
+  const fixValues = ["0", "1", "2", "3"] as const;
+  const maxFixAttempts = Number(
+    await selectOne(
+      "Максимум исправлений (--max-fix-attempts)",
+      fixValues.map((value) => ({
+        value,
+        label:
+          Number(value) === ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS
+            ? `${value} — по умолчанию`
+            : value,
+      })),
+      pickIndex(
+        fixValues,
+        String(defaults?.maxFixAttempts ?? ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS),
+        String(ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS),
+      ),
+    ),
+  );
+
+  const mode = await selectOne(
+    "Режим",
+    [
+      { value: "normal", label: "обычный — выполнить анализ и записать qa/test-plan.json" },
+      { value: "dry-run", label: "dry-run — показать задачи без вызовов opencode и записи" },
+    ],
+    defaults?.dryRun ? 1 : 0,
+  );
+  const dryRun = mode === "dry-run";
+
+  const keepTmp =
+    (await selectOne(
+      "Сохранить qa/.tmp/ (--keep-tmp)?",
+      [
+        { value: "no", label: "нет — удалить временную папку после завершения" },
+        { value: "yes", label: "да — не удалять qa/.tmp/ (--keep-tmp)" },
+      ],
+      defaults?.keepTmp ? 1 : 0,
+    )) === "yes";
+
+  console.log("");
+  console.log(
+    `${BOLD}Итог:${RESET} модель=${model}, concurrency=${concurrency}, ` +
+      `max-fix-attempts=${maxFixAttempts}, режим=${dryRun ? "dry-run" : "обычный"}, ` +
+      `keep-tmp=${keepTmp ? "да" : "нет"}`,
+  );
+  return { model, concurrency, maxFixAttempts, dryRun, keepTmp };
+}
+
+/** Offer the next step after a successful interactive qa analyze run. */
+export async function promptAnalyzeNextAction(): Promise<AnalyzeNextAction> {
+  console.log("");
+  const value = await selectOne(
+    "Следующее действие",
+    [
+      { value: "exit", label: "выйти" },
+      { value: "validate", label: "qa validate — проверить qa/test-plan.json" },
+      { value: "run-fast", label: "qa run --preset fast — быстрый прогон" },
+    ],
+    0,
+  );
+  return value as AnalyzeNextAction;
 }

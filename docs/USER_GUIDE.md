@@ -91,6 +91,18 @@ qa run --preset fast
 
 В TTY голый `qa run` без `qa/config.json` сам запускает мастер. Явно: `qa run --wizard` или `qa run -i`. Мастер спрашивает цель (`vite-pwa` с `baseUrl` и `serverCommand` или `web-url` с URL), устройства (мультивыбор, можно `all`), ориентацию, матрицу и дополнительные опции `explore`, `headed`, `record-all`, затем предлагает сохранить дефолты в `qa/config.json` (`test-plan.json` не меняется). Управление: стрелки вверх/вниз, пробел — чекбоксы, Enter — подтвердить, Esc или Ctrl+C — отмена с кодом `2`. В не-TTY (CI, пайпы, тесты) и при передаче других флагов мастер не запускается; `--no-interactive` запрещает его явно. Сохранённые `matrix`, `explore`, `headed`, `recordAll` подхватываются как дефолты, но явные флаги и `--preset` по-прежнему сильнее.
 
+### Интерактивный мастер qa analyze
+
+В TTY голый `qa analyze` без флагов сам запускает мастер; явно — `qa analyze --wizard` или `qa analyze -i`. В не-TTY, при передаче флагов (`--model`, `--concurrency`, `--max-fix-attempts`, `--dry-run`, `--keep-tmp`) или с `--no-interactive` мастер не запускается. Шаги мастера:
+
+- модель: список берётся из `opencode models` с коротким таймаутом до 5 секунд; `opencode/deepseek-v4.1-flash-free` всегда первый и выбран по умолчанию; при ошибке или пустом выводе остаются модель по умолчанию и ручной ввод `<provider/model>`;
+- `--concurrency`: `1`, `2` (по умолчанию) или `4`;
+- `--max-fix-attempts`: `0`, `1`, `2` (по умолчанию) или `3`;
+- режим: обычный анализ или `--dry-run` (план задач без вызовов opencode и записи файлов);
+- `--keep-tmp`: да/нет.
+
+Управление: стрелки/`j`/`k` или цифры, Enter — подтвердить, Esc или Ctrl+C — отмена с кодом `2`. После успешного обычного анализа в TTY мастер предлагает следующее действие: выйти, выполнить `qa validate` для `qa/test-plan.json` или запустить `qa run --preset fast`.
+
 ### Все команды и флаги
 
 ```text
@@ -99,6 +111,7 @@ qa prompt <generate|update|fix> [--copy]
 qa validate [path]
 qa export-schema [--out <dir>]
 qa run [plan] [опции]
+qa analyze [опции]
 qa report [--path <file> | --run <runId> | --root <dir>] [--no-open]
 qa --help
 ```
@@ -132,6 +145,18 @@ qa --help
 
 Плагины и модули: `network-guard`, `probe-console-net`, `probe-layout`, `probe-motion`, `probe-visual`, `module-matrix`, `module-explorer`, `reporter-json`, `reporter-html`, `reporter-cloud`. `reporter-json` и `reporter-html` включаются автоматически, если их явно не отключить через `--disable-modules`; `module-explorer` по умолчанию выключен; `reporter-cloud` — заглушка, включается только через `--modules reporter-cloud`.
 
+Опции `qa analyze`:
+
+| Флаг | Описание |
+| --- | --- |
+| `--wizard`, `-i` | Интерактивный мастер в TTY (модель, concurrency, max-fix-attempts, режим, keep-tmp) |
+| `--no-interactive` | Явно запретить мастер (CI, пайпы, тесты) |
+| `--model <provider/model>` | Модель для `opencode run` (по умолчанию `opencode/deepseek-v4.1-flash-free`) |
+| `--concurrency <n>` | Число параллельных воркеров (по умолчанию 2) |
+| `--max-fix-attempts <n>` | Максимум точечных исправлений по ошибке `qa validate` (по умолчанию 2) |
+| `--keep-tmp` | Не удалять `qa/.tmp/` после завершения |
+| `--dry-run` | Показать задачи и пути без вызовов opencode и записи файлов |
+
 Примеры:
 
 ```bash
@@ -144,6 +169,10 @@ qa run --modules module-explorer,probe-motion
 qa run --disable-modules probe-motion,reporter-html
 qa run --explore --max-depth 2 --max-actions 25 --max-time-ms 30000 --allow-destructive
 qa run --record-all --update-baselines
+qa analyze
+qa analyze --wizard
+qa analyze --no-interactive --dry-run
+qa analyze --model opencode/deepseek-v4.1-flash-free --concurrency 2 --max-fix-attempts 2
 ```
 
 В конце каждого `qa run` печатаются три короткие подсказки: путь и команда `qa report`; при падениях — точная команда `npx playwright show-trace` для первого `trace.zip` и команда `qa prompt fix --copy`; без падений — быстрый повтор и ссылка на `qa --help`.

@@ -4,6 +4,14 @@ import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  ANALYZE_DEFAULT_CONCURRENCY,
+  ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
+  ANALYZE_DEFAULT_MODEL,
+  parseAnalyzeArgs,
+  runAnalyze,
+  type AnalyzeOptions,
+} from "./analyze.js";
 import { writeJsonSchema } from "./contracts/exportJsonSchema.js";
 import { TestPlanSchema } from "./contracts/schema.js";
 import { DEFAULT_ARTIFACT_ROOT, RunnerConfigError, runPlan, type RunOverrides } from "./engine/runner.js";
@@ -24,7 +32,13 @@ import {
   saveProjectConfig,
   type RunPresetName,
 } from "./projectConfig.js";
-import { isWizardSupported, runWizard, WizardCancelledError } from "./wizard.js";
+import {
+  isWizardSupported,
+  promptAnalyzeNextAction,
+  runAnalyzeWizard,
+  runWizard,
+  WizardCancelledError,
+} from "./wizard.js";
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
@@ -102,6 +116,30 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
         --record-all                Сохранять видео и для успешных кейсов
         --update-baselines          Перезаписать эталоны qa/baselines текущими скриншотами
 
+  qa analyze [опции]
+      Автоанализ проекта через headless opencode run с изоляцией контекста:
+      3 изолированные задачи в qa/.tmp/ (stack-routes.json, selectors.json,
+      flows.json), локальная сборка qa/test-plan.json по qa/schema.json,
+      проверка qa validate и точечные исправления по тексту ошибки валидатора.
+
+      Интерактивный мастер (только в TTY):
+        qa analyze --wizard (или -i)  модель, concurrency, max-fix-attempts,
+                                     режим (обычный/dry-run), --keep-tmp
+        --no-interactive             не запускать мастер (CI, пайпы, тесты)
+        Голый qa analyze в TTY запускает мастер сам.
+        В не-TTY или при передаче флагов (--model, --concurrency,
+        --max-fix-attempts, --dry-run, --keep-tmp) мастер не запускается.
+        После успешного анализа в TTY можно выполнить qa validate или
+        qa run --preset fast.
+
+        --model <provider/model>    Модель opencode (по умолчанию opencode/deepseek-v4.1-flash-free)
+        --concurrency <n>           Параллельных воркеров (по умолчанию 2)
+        --max-fix-attempts <n>      Лимит точечных исправлений (по умолчанию 2)
+        --keep-tmp                  Не удалять qa/.tmp/ после завершения
+        --dry-run                   Показать план задач без вызовов opencode и записи файлов
+        --wizard, -i                Запустить интерактивный мастер (только TTY)
+        --no-interactive            Явно запретить мастер
+
   qa report [опции]
       Напечатать путь report.html и открыть его в браузере ОС.
         --path <file>               Конкретный report.html (по умолчанию qa/.runs/latest/report.html)
@@ -122,6 +160,9 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa run --preset full --max-combinations 120
   qa run --devices mobile,tablets --orientation both --matrix pairwise
   qa run --flow login-flow --url https://staging.example.test --headed --record-all
+  qa analyze --dry-run
+  qa analyze --wizard
+  qa analyze --no-interactive --model opencode/deepseek-v4.1-flash-free --concurrency 2
   qa prompt update
   qa prompt fix --copy
   qa report
@@ -159,6 +200,48 @@ const RUN_USAGE = `qa run — запуск QA-плана
   --flow, --modules, --disable-modules, --states, --max-* — см. qa --help
 
 Коды выхода: 0 — успех, 1 — есть упавшие тесты, 2 — ошибка конфигурации или аргументов.`;
+
+const ANALYZE_USAGE = `qa analyze — автоанализ проекта через headless opencode run
+
+Использование:
+  qa analyze [опции]
+  qa analyze --wizard
+  qa analyze --no-interactive [опции]
+
+Интерактивный мастер (только TTY):
+  --wizard, -i                Модель, concurrency, max-fix-attempts, режим
+                              (обычный/dry-run) и --keep-tmp.
+  --no-interactive            Явно запретить мастер (CI, пайпы, тесты).
+  Голый qa analyze в TTY запускает мастер сам.
+  В не-TTY или при передаче флагов (--model, --concurrency, --max-fix-attempts,
+  --dry-run, --keep-tmp) мастер не запускается.
+  Список моделей берётся из opencode models (таймаут до 5 сек); если он
+  недоступен или пуст — используется модель по умолчанию и ручной ввод.
+  После успешного анализа в TTY можно сразу выбрать: выйти, qa validate
+  или qa run --preset fast.
+
+Опции:
+  --model <provider/model>    Модель для opencode run
+                              (по умолчанию ${ANALYZE_DEFAULT_MODEL})
+  --concurrency <n>           Число параллельных воркеров (по умолчанию ${ANALYZE_DEFAULT_CONCURRENCY})
+  --max-fix-attempts <n>      Максимум точечных исправлений по ошибке qa validate
+                              (по умолчанию ${ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS})
+  --keep-tmp                  Не удалять qa/.tmp/ после завершения
+  --dry-run                   Показать задачи и пути без вызовов opencode и записи
+  --wizard, -i                Запустить интерактивный мастер (только TTY)
+  --no-interactive            Не запускать мастер
+  -h, --help                  Показать эту справку
+
+Задачи в qa/.tmp/ (каждый воркер пишет только свой файл):
+  stack-routes.json           package.json, vite.config, маршруты, API
+  selectors.json              существующие data-testid, роли, недостающие testId
+  flows.json                  короткие flows по ключевым экранам (локаторы из qa/schema.json)
+
+Результат: qa/test-plan.json, проверенный qa validate; при ошибке — не более
+--max-fix-attempts вызовов opencode run только с текстом ошибки валидатора.
+В конце печатается краткий итог и список недостающих data-testid.
+
+Коды выхода: 0 — успех, 1 — ошибка выполнения/opencode, 2 — ошибка аргументов или конфигурации.`;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -747,6 +830,119 @@ async function runCommand(args: readonly string[]): Promise<number> {
   return summary.exitCode;
 }
 
+async function analyzeCommand(args: readonly string[]): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseAnalyzeArgs(args);
+  } catch (error) {
+    if (error instanceof RunnerConfigError) {
+      console.error(`Config error: ${error.message}\n${ANALYZE_USAGE}`);
+      return EXIT_CONFIG;
+    }
+    throw error;
+  }
+  if (parsed.help) {
+    console.log(ANALYZE_USAGE);
+    return EXIT_OK;
+  }
+
+  let options: AnalyzeOptions = { ...parsed.options };
+  const tty = isWizardSupported();
+  const shouldWizard = !parsed.noInteractive && (parsed.wizard || args.length === 0);
+  if (shouldWizard) {
+    if (!tty) {
+      if (parsed.wizard) {
+        console.error("Интерактивный мастер недоступен: stdin/stdout не TTY. Продолжаю без мастера.");
+      }
+    } else {
+      try {
+        const wizard = await runAnalyzeWizard({
+          cwd: process.cwd(),
+          defaults: parsed.options,
+        });
+        options = { ...options, ...wizard };
+      } catch (error) {
+        if (error instanceof WizardCancelledError) {
+          console.error("Мастер отменён. Настройки не изменены.");
+          return EXIT_CONFIG;
+        }
+        throw error;
+      }
+    }
+  }
+
+  const result = await runAnalyze({
+    ...options,
+    cwd: process.cwd(),
+    onProgress: (message) => console.error(message),
+  });
+
+  if (result.dryRun) {
+    console.log("[dry-run] Вызовы opencode run и запись файлов не выполнялись.");
+    console.log(`  Модель: ${result.model}`);
+    console.log(`  Concurrency: ${result.concurrency}, max-fix-attempts: ${result.maxFixAttempts}`);
+    console.log(`  Timeout на шаг: ${result.timeoutMs} мс`);
+    console.log(`  Временная папка: ${result.tmpDirRel}/${result.keepTmp ? " (будет сохранена)" : ""}`);
+    console.log(`  План: ${result.planPathRel}`);
+    console.log("  Задачи:");
+    for (const task of result.tasks) {
+      console.log(`    - ${task.id} -> ${task.outputPathRel}`);
+    }
+    return EXIT_OK;
+  }
+
+  console.log(
+    `Анализ завершён: ${result.planPathRel} валиден (шагов: ${result.steps}, flows: ${result.flows})`,
+  );
+  console.log(
+    `Модель: ${result.model}; concurrency: ${result.concurrency}; ` +
+      `исправлений: ${result.fixAttemptsUsed}/${result.maxFixAttempts}; ` +
+      `проверок qa validate: ${result.validationAttempts}`,
+  );
+  console.log(
+    `Найдено: маршрутов ${result.stats.routes}, API ${result.stats.api}, ` +
+      `data-testid ${result.stats.testIds}, flows ${result.flows}`,
+  );
+  if (result.keepTmp) {
+    console.log(`Временная папка сохранена: ${result.tmpDirRel}/`);
+  } else if (result.tmpRemoved) {
+    console.log(`Временная папка удалена: ${result.tmpDirRel}/`);
+  } else {
+    console.log(`Временная папка не удалена: ${result.tmpDirRel}/`);
+  }
+  if (result.missingTestIds.length === 0) {
+    console.log("Недостающие data-testid: нет");
+  } else {
+    console.log(`Недостающие data-testid (${result.missingTestIds.length}):`);
+    for (const entry of result.missingTestIds) {
+      const id = entry.suggestedTestId ?? entry.element ?? "(без имени)";
+      const details: string[] = [];
+      if (entry.screen) details.push(`экран ${entry.screen}`);
+      if (entry.element && entry.element !== id) details.push(entry.element);
+      if (entry.reason) details.push(entry.reason);
+      console.log(`  - ${id}${details.length > 0 ? ` — ${details.join("; ")}` : ""}`);
+    }
+  }
+  if (tty) {
+    try {
+      const nextAction = await promptAnalyzeNextAction();
+      if (nextAction === "validate") {
+        return await validatePlan([result.planPathRel]);
+      }
+      if (nextAction === "run-fast") {
+        return await runCommand(["--preset", "fast"]);
+      }
+    } catch (error) {
+      if (error instanceof WizardCancelledError) {
+        console.log("Выход.");
+        return EXIT_OK;
+      }
+      throw error;
+    }
+  }
+  return EXIT_OK;
+}
+
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const [command, ...args] = argv;
   try {
@@ -761,6 +957,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         return await exportSchema(args);
       case "run":
         return await runCommand(args);
+      case "analyze":
+        return await analyzeCommand(args);
       case "report":
         return await reportCommand(args);
       case "-h":
