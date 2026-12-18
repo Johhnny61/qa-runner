@@ -15,14 +15,17 @@ npm link
 
 После `npm link` команда `qa` доступна в PATH. Если связывать пакет не хочется, используйте `node dist/cli.js` вместо `qa` (в этом руководстве везде подразумевается `qa`).
 
-Базовый цикл из четырёх команд в папке проекта:
+Базовый цикл в папке проекта:
 
 ```bash
 qa init                      # определить стек, создать qa/config.json, qa/schema.json и запись в .gitignore
-qa prompt generate --copy    # скопировать готовый промт для ИИ-генератора плана
+qa analyze                   # автоанализ через opencode и сборка qa/test-plan.json (в TTY — мастер)
+qa validate qa/test-plan.json # проверить план (обычно уже сделано внутри qa analyze)
 qa run --preset fast         # быстрый прогон: ios-phone + android-phone, portrait, matrix smoke
 qa report                    # открыть qa/.runs/latest/report.html
 ```
+
+Если `opencode` недоступен или план удобнее готовить вручную в чате с ИИ, вместо `qa analyze` используйте `qa prompt generate --copy` и вставьте промт в ИИ-чат.
 
 Что делает `qa init`:
 
@@ -31,7 +34,7 @@ qa report                    # открыть qa/.runs/latest/report.html
 - создаёт `qa/config.json` с дефолтами: `devices: ["all"]`, `orientation: "portrait"`, `serverCommand`, `baseUrl`, `disabledModules: []` (плюс `targetType`);
 - безопасно добавляет `qa/.runs/` в `.gitignore`, если такой строки ещё нет;
 - не перезаписывает существующий `qa/config.json` без `qa init --force` и никогда не изменяет `test-plan.json`;
-- печатает следующие шаги: `qa prompt generate`, `qa run`, `qa report`.
+- печатает актуальные следующие шаги: `qa analyze`, `qa validate`, `qa run --preset fast`, `qa report` (и запасной вариант с `qa prompt generate --copy`).
 
 План по умолчанию ищется в `qa/test-plan.json`, затем в корневом `test-plan.json` (для совместимости). Путь можно задать явно: `qa run path/to/plan.json`. Команда `qa validate` без аргумента проверяет план по тем же правилам.
 
@@ -95,13 +98,17 @@ qa run --preset fast
 
 В TTY голый `qa analyze` без флагов сам запускает мастер; явно — `qa analyze --wizard` или `qa analyze -i`. В не-TTY, при передаче флагов (`--model`, `--concurrency`, `--max-fix-attempts`, `--dry-run`, `--keep-tmp`) или с `--no-interactive` мастер не запускается. Шаги мастера:
 
-- модель: список берётся из `opencode models` с коротким таймаутом до 5 секунд; `opencode/deepseek-v4.1-flash-free` всегда первый и выбран по умолчанию; при ошибке или пустом выводе остаются модель по умолчанию и ручной ввод `<provider/model>`;
+- модель: компактный прокручиваемый список из `opencode models` (короткий таймаут до 5 секунд); `opencode/deepseek-v4.1-flash-free` всегда первый и выбран по умолчанию; при ошибке или пустом выводе остаются модель по умолчанию и ручной ввод `<provider/model>`;
 - `--concurrency`: `1`, `2` (по умолчанию) или `4`;
 - `--max-fix-attempts`: `0`, `1`, `2` (по умолчанию) или `3`;
 - режим: обычный анализ или `--dry-run` (план задач без вызовов opencode и записи файлов);
 - `--keep-tmp`: да/нет.
 
 Управление: стрелки/`j`/`k` или цифры, Enter — подтвердить, Esc или Ctrl+C — отмена с кодом `2`. После успешного обычного анализа в TTY мастер предлагает следующее действие: выйти, выполнить `qa validate` для `qa/test-plan.json` или запустить `qa run --preset fast`.
+
+Таймаут воркеров `opencode run` по умолчанию отключён: воркер работает до завершения или ошибки (`exit != 0` / сигнал). Флаг `--task-timeout-ms <ms>` задаёт необязательный лимит на один вызов; `0` или отсутствие флага означают отсутствие ограничения. Поиск списка моделей `opencode models` по-прежнему ограничен 5 секундами.
+
+Во время анализа в TTY показывается спиннер «Идёт анализ...» с активными задачами и прошедшим временем; в не-TTY выводятся редкие строки прогресса без спама. При ошибке показываются код выхода или сигнал и путь к логу в `qa/.tmp/` (логи сохраняются для разбора).
 
 ### Все команды и флаги
 
@@ -154,8 +161,11 @@ qa --help
 | `--model <provider/model>` | Модель для `opencode run` (по умолчанию `opencode/deepseek-v4.1-flash-free`) |
 | `--concurrency <n>` | Число параллельных воркеров (по умолчанию 2) |
 | `--max-fix-attempts <n>` | Максимум точечных исправлений по ошибке `qa validate` (по умолчанию 2) |
+| `--task-timeout-ms <ms>` | Необязательный лимит времени одного вызова `opencode run` в миллисекундах; `0` или отсутствие флага — без ограничения (по умолчанию) |
 | `--keep-tmp` | Не удалять `qa/.tmp/` после завершения |
 | `--dry-run` | Показать задачи и пути без вызовов opencode и записи файлов |
+
+Оформление CLI (цвета, бейджи статусов, разделители) включается только при выводе в TTY и автоматически отключается переменной окружения `NO_COLOR=1`.
 
 Примеры:
 
@@ -173,6 +183,7 @@ qa analyze
 qa analyze --wizard
 qa analyze --no-interactive --dry-run
 qa analyze --model opencode/deepseek-v4.1-flash-free --concurrency 2 --max-fix-attempts 2
+qa analyze --task-timeout-ms 300000
 ```
 
 В конце каждого `qa run` печатаются три короткие подсказки: путь и команда `qa report`; при падениях — точная команда `npx playwright show-trace` для первого `trace.zip` и команда `qa prompt fix --copy`; без падений — быстрый повтор и ссылка на `qa --help`.
@@ -277,8 +288,8 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 Встроенные промты не содержат markdown-символов и включают реальные абсолютные пути к текущей папке проекта и пакету qa-runner (`prompts/GENERATOR.md`, `prompts/FIX_BUGS.md`, `qa/schema.json`, `dist/cli.js`).
 
 1. `qa init` — подготовить `qa/config.json`, `qa/schema.json` и `.gitignore`.
-2. `qa prompt generate --copy` — вывести и скопировать промт генерации плана. ИИ читает `prompts/GENERATOR.md` и `qa/schema.json`, сканирует проект, создаёт `qa/test-plan.json`, перечисляет недостающие `data-testid` и добивается `qa validate qa/test-plan.json` с кодом `0`.
-3. `qa run --preset fast` — первый прогон.
+2. `qa analyze` — основной путь: headless `opencode run` в изолированных задачах собирает `qa/test-plan.json` и проверяет его через `qa validate`. Для ручной генерации в чате с ИИ используйте запасной вариант `qa prompt generate --copy`: ИИ читает `prompts/GENERATOR.md` и `qa/schema.json`, сканирует проект, создаёт `qa/test-plan.json`, перечисляет недостающие `data-testid` и добивается `qa validate qa/test-plan.json` с кодом `0`.
+3. `qa validate qa/test-plan.json` (обычно уже выполнено внутри `qa analyze`) и `qa run --preset fast` — первый прогон.
 4. При падениях: кнопка «Скопировать для ИИ» в `report.html`, либо `qa prompt fix --copy`. Промт содержит путь к `report.json` и краткий список id упавших прогонов; ИИ читает `prompts/FIX_BUGS.md`, только `report.json` и указанные файлы кода, не удаляет тесты, чинит причину и перезапускает только упавший flow.
 5. После изменений в коде: `qa prompt update` (или `qa prompt update --copy`) — промт инкрементального обновления `qa/test-plan.json` по `git diff`.
 
@@ -291,7 +302,8 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 | Проблема | Решение |
 | --- | --- |
 | `qa: command not found` | Выполните `npm run build && npm link` в папке пакета или запускайте `node /путь/к/qa-runner/dist/cli.js` |
-| `qa run` пишет «план не найден» и выходит с кодом 2 | Выполните `qa init`, затем `qa prompt generate --copy` и создайте `qa/test-plan.json`; либо разово укажите `qa run --url <url>` |
+| `qa run` пишет «план не найден» и выходит с кодом 2 | Выполните `qa init`, затем `qa analyze` (или `qa prompt generate --copy`) и создайте `qa/test-plan.json`; либо разово укажите `qa run --url <url>` |
+| Воркер `qa analyze` долго не завершается | По умолчанию таймаута нет; ограничьте один вызов явно: `qa analyze --task-timeout-ms 300000`, а при ошибке смотрите лог из сообщения в `qa/.tmp/` |
 | В терминале `qa run` задаёт вопросы мастера | Это интерактивный режим для голого `qa run` без `qa/config.json`; для скриптов добавьте `--no-interactive` или любые флаги (`--preset fast`) |
 | `Executable doesn't exist ... playwright` | Установите браузеры: `npx playwright install chromium webkit` |
 | Все кейсы `not_configured` | Опишите состояния `empty/edge/loading/error` через `mockRoutes` или `setStorage` в плане |
@@ -322,6 +334,7 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 | Репортёры | `src/reporters/jsonReporter.ts`, `htmlReporter.ts`, `reportTypes.ts` | JSON-схема отчёта `schemaVersion 1`, статический HTML, облачная заглушка |
 | ИИ-промты | `src/prompts.ts`, `prompts/GENERATOR.md`, `prompts/FIX_BUGS.md` | Шаблоны промтов и инструкции для агентов |
 | Конфиг и пресеты | `src/projectConfig.ts` | Дефолты `qa/config.json`, автодетект стека, пресеты `fast`/`full`, слияние приоритетов |
+| Оформление терминала | `src/ui.ts` | Цвета с учётом TTY/`NO_COLOR`, бейджи статусов, разделители и обрезка строк по ширине терминала |
 | Облако и подписка | `src/reporters/cloudReporterStub.ts`, `src/core/entitlement.ts` | `reporter-cloud` по умолчанию выключен, проверяет `entitlement.cloudUpload` и переменную `QA_CLOUD_ENDPOINT`, готовит payload `qa-cloud-upload-request` локально и ничего не отправляет; включение: `--modules reporter-cloud`. Реальная загрузка подключается в будущем без изменения отчёта |
 
 Будущие нативные драйверы и облачная загрузка не меняют формат плана и отчёта: план уже поддерживает `ios-native`, `android-native`, `desktop-app`, а `QaReport` и `reporter-cloud` готовы к появлению реального транспорта.

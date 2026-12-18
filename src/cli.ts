@@ -32,6 +32,7 @@ import {
   saveProjectConfig,
   type RunPresetName,
 } from "./projectConfig.js";
+import { createUi } from "./ui.js";
 import {
   isWizardSupported,
   promptAnalyzeNextAction,
@@ -43,6 +44,9 @@ import {
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
 const EXIT_CONFIG = 2;
+
+const outUi = createUi(process.stdout);
+const errUi = createUi(process.stderr);
 
 const USAGE = `qa-runner — кросс-платформенный QA в терминале
 
@@ -128,13 +132,16 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
         --no-interactive             не запускать мастер (CI, пайпы, тесты)
         Голый qa analyze в TTY запускает мастер сам.
         В не-TTY или при передаче флагов (--model, --concurrency,
-        --max-fix-attempts, --dry-run, --keep-tmp) мастер не запускается.
+        --max-fix-attempts, --task-timeout-ms, --dry-run, --keep-tmp)
+        мастер не запускается.
         После успешного анализа в TTY можно выполнить qa validate или
         qa run --preset fast.
 
         --model <provider/model>    Модель opencode (по умолчанию opencode/deepseek-v4.1-flash-free)
         --concurrency <n>           Параллельных воркеров (по умолчанию 2)
         --max-fix-attempts <n>      Лимит точечных исправлений (по умолчанию 2)
+        --task-timeout-ms <ms>      Лимит времени одного opencode run в мс
+                                    (0 или не задано — без ограничения)
         --keep-tmp                  Не удалять qa/.tmp/ после завершения
         --dry-run                   Показать план задач без вызовов opencode и записи файлов
         --wizard, -i                Запустить интерактивный мастер (только TTY)
@@ -163,6 +170,7 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa analyze --dry-run
   qa analyze --wizard
   qa analyze --no-interactive --model opencode/deepseek-v4.1-flash-free --concurrency 2
+  qa analyze --task-timeout-ms 300000
   qa prompt update
   qa prompt fix --copy
   qa report
@@ -214,7 +222,7 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
   --no-interactive            Явно запретить мастер (CI, пайпы, тесты).
   Голый qa analyze в TTY запускает мастер сам.
   В не-TTY или при передаче флагов (--model, --concurrency, --max-fix-attempts,
-  --dry-run, --keep-tmp) мастер не запускается.
+  --task-timeout-ms, --dry-run, --keep-tmp) мастер не запускается.
   Список моделей берётся из opencode models (таймаут до 5 сек); если он
   недоступен или пуст — используется модель по умолчанию и ручной ввод.
   После успешного анализа в TTY можно сразу выбрать: выйти, qa validate
@@ -226,6 +234,9 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
   --concurrency <n>           Число параллельных воркеров (по умолчанию ${ANALYZE_DEFAULT_CONCURRENCY})
   --max-fix-attempts <n>      Максимум точечных исправлений по ошибке qa validate
                               (по умолчанию ${ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS})
+  --task-timeout-ms <ms>      Лимит времени на один вызов opencode run в мс
+                              (0 или не задано — без ограничения; по умолчанию
+                              воркер работает до завершения или ошибки)
   --keep-tmp                  Не удалять qa/.tmp/ после завершения
   --dry-run                   Показать задачи и пути без вызовов opencode и записи
   --wizard, -i                Запустить интерактивный мастер (только TTY)
@@ -274,33 +285,43 @@ async function initCommand(args: readonly string[]): Promise<number> {
   }
   const result = await initProject(process.cwd(), { force });
   const detection = result.detection;
-  console.log(`Тип проекта: ${detection.targetType} (${detection.reason})`);
+  console.log(`${outUi.bold("Тип проекта:")} ${detection.targetType} (${detection.reason})`);
   if (detection.targetType === "web-url") {
     console.log(
-      "Подсказка: Vite/PWA не обнаружен, выбран режим web-url. Укажите baseUrl в qa/config.json или запускайте qa run --url <url>.",
+      outUi.dim(
+        "Подсказка: Vite/PWA не обнаружен, выбран режим web-url. Укажите baseUrl в qa/config.json или запускайте qa run --url <url>.",
+      ),
     );
   }
-  console.log(`Schema: ${displayPath(result.schemaPath)}`);
+  console.log(`${outUi.bold("Schema:")} ${displayPath(result.schemaPath)}`);
   if (result.configWritten) {
     const action = result.configExisted ? "overwritten with --force" : "created";
-    console.log(`Config: ${displayPath(result.configPath)} (${action})`);
+    console.log(`${outUi.bold("Config:")} ${displayPath(result.configPath)} (${action})`);
   } else {
-    console.log(`Config: ${displayPath(result.configPath)} already exists (preserved; use --force to overwrite)`);
+    console.log(
+      `${outUi.bold("Config:")} ${displayPath(result.configPath)} already exists (preserved; use --force to overwrite)`,
+    );
   }
   if (result.existingPlans.length > 0) {
-    console.log(`Existing plan preserved: ${result.existingPlans.join(", ")}`);
+    console.log(`${outUi.bold("Existing plan preserved:")} ${result.existingPlans.join(", ")}`);
   }
   console.log(
     result.gitignoreAdded
-      ? ".gitignore: added qa/.runs/"
-      : ".gitignore: qa/.runs/ already present",
+      ? `${outUi.bold(".gitignore:")} added qa/.runs/`
+      : `${outUi.bold(".gitignore:")} qa/.runs/ already present`,
   );
-  console.log("Дальше:");
-  console.log("  1. qa prompt generate --copy");
-  console.log("  2. qa run --preset fast");
-  console.log("  3. qa report");
+  console.log(outUi.heading("Дальше:"));
+  console.log(`  ${outUi.cyan("1. qa analyze")}            — автоанализ проекта и сборка qa/test-plan.json`);
+  console.log(`  ${outUi.cyan("2. qa validate")}           — проверить qa/test-plan.json`);
+  console.log(`  ${outUi.cyan("3. qa run --preset fast")}  — первый прогон`);
+  console.log(`  ${outUi.cyan("4. qa report")}             — открыть отчёт`);
+  console.log(
+    outUi.dim("  Без opencode: qa prompt generate --copy → qa validate → qa run --preset fast"),
+  );
   if (detection.targetType === "web-url") {
-    console.log("Для обычного сайта: укажите baseUrl в qa/config.json или запускайте qa run --url <url>.");
+    console.log(
+      outUi.dim("Для обычного сайта: укажите baseUrl в qa/config.json или запускайте qa run --url <url>."),
+    );
   }
   return EXIT_OK;
 }
@@ -773,13 +794,21 @@ async function runCommand(args: readonly string[]): Promise<number> {
   }
   for (const item of summary.cases) {
     if (item.status === "passed") {
-      console.log(`PASS ${item.label}${item.video ? ` video=${item.video}` : ""}`);
+      console.log(
+        `${outUi.badge("PASS", "pass")} ${item.label}${item.video ? ` video=${item.video}` : ""}`,
+      );
     } else if (item.status === "SKIPPED") {
-      console.log(`SKIPPED ${item.label}: ${item.reason ?? "skipped"}`);
+      console.log(
+        `${outUi.badge("SKIPPED", "skip")} ${item.label}: ${item.reason ?? "skipped"}`,
+      );
     } else if (item.status === "NOT_CONFIGURED") {
-      console.log(`NOT_CONFIGURED ${item.label}: ${item.reason ?? "data state not described in test-plan.json"}`);
+      console.log(
+        `${outUi.badge("NOT_CONFIGURED", "skip")} ${item.label}: ${item.reason ?? "data state not described in test-plan.json"}`,
+      );
     } else {
-      console.log(`FAIL ${item.label}: ${item.error ?? "unknown error"}`);
+      console.log(
+        `${outUi.badge("FAIL", "fail")} ${item.label}: ${item.error ?? "unknown error"}`,
+      );
     }
   }
   if (summary.explorer) {
@@ -804,7 +833,7 @@ async function runCommand(args: readonly string[]): Promise<number> {
     console.log(`Report JSON: ${joinRelativePath(artifactRootRel, "latest", "report.json")}`);
   }
 
-  console.log("Подсказки:");
+  console.log(outUi.heading("Подсказки:"));
   console.log(`  1. Открыть отчёт: qa report (${reportHtmlRel})`);
   if (summary.failed > 0) {
     const failedRun = summary.report?.runs.find((run) => run.status === "failed");
@@ -874,14 +903,15 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
   const result = await runAnalyze({
     ...options,
     cwd: process.cwd(),
-    onProgress: (message) => console.error(message),
   });
 
   if (result.dryRun) {
     console.log("[dry-run] Вызовы opencode run и запись файлов не выполнялись.");
     console.log(`  Модель: ${result.model}`);
     console.log(`  Concurrency: ${result.concurrency}, max-fix-attempts: ${result.maxFixAttempts}`);
-    console.log(`  Timeout на шаг: ${result.timeoutMs} мс`);
+    console.log(
+      `  Timeout на шаг: ${result.timeoutMs > 0 ? `${result.timeoutMs} мс` : "без ограничения"}`,
+    );
     console.log(`  Временная папка: ${result.tmpDirRel}/${result.keepTmp ? " (будет сохранена)" : ""}`);
     console.log(`  План: ${result.planPathRel}`);
     console.log("  Задачи:");
@@ -892,7 +922,7 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
   }
 
   console.log(
-    `Анализ завершён: ${result.planPathRel} валиден (шагов: ${result.steps}, flows: ${result.flows})`,
+    `${outUi.green("Анализ завершён:")} ${result.planPathRel} валиден (шагов: ${result.steps}, flows: ${result.flows})`,
   );
   console.log(
     `Модель: ${result.model}; concurrency: ${result.concurrency}; ` +
@@ -974,14 +1004,18 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
   } catch (error) {
     if (error instanceof RunnerConfigError) {
-      console.error(error.message.startsWith("Config error:") ? error.message : `Config error: ${error.message}`);
+      console.error(
+        error.message.startsWith("Config error:")
+          ? `${errUi.red("Config error:")}${error.message.slice("Config error:".length)}`
+          : `${errUi.red("Config error:")} ${error.message}`,
+      );
       return EXIT_CONFIG;
     }
     if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "NOT_IMPLEMENTED") {
       console.error(errorMessage(error));
       return EXIT_CONFIG;
     }
-    console.error(`Error: ${errorMessage(error)}`);
+    console.error(`${errUi.red("Error:")} ${errorMessage(error)}`);
     return EXIT_FAILURE;
   }
 }

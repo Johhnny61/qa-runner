@@ -1,4 +1,13 @@
-# qa-runner — STATE (Часть 8 — интерактивный мастер qa analyze)
+# qa-runner — STATE (Часть 9 — визуал, живой прогресс и таймауты qa analyze)
+
+## Статус (Часть 9 — готова)
+- Добавлен единый модуль оформления `src/ui.ts`: ANSI-цвета отключаются в не-TTY и при `NO_COLOR` (также `TERM=dumb`), есть бейджи статусов (`badge`/`statusBadge`), разделители, `stripAnsi`/`visibleWidth`/`truncateAnsi`. Подключён в `src/cli.ts`, `src/wizard.ts`, `src/analyze.ts`; новых npm-зависимостей нет.
+- `qa analyze`: дефолтный таймаут воркеров `opencode run` снят (`ANALYZE_DEFAULT_TIMEOUT_MS = 0`) — воркер работает до завершения или ошибки (`exit != 0` / сигнал). Добавлен флаг `--task-timeout-ms <ms>` (0 или не задано = без ограничения); сохранена совместимость с `timeoutMs` в `AnalyzeOptions` и `QA_ANALYZE_TIMEOUT_MS`; таймаут `opencode models` остался 5 сек. Обновлены `qa --help` и `qa analyze --help`.
+- `src/wizard.ts`: `rawPrompt` переписан (возврат к началу блока, `\r`, очистка `\x1b[J`, обрезка по ширине терминала с fallback 80 колонок) — при навигации стрелками нет лишних пустых строк и дублей; заголовки мастеров с разделителем; компактное меню выбора моделей (окно до 7 строк, счётчик, прокрутка, подсказка).
+- `src/analyze.ts`: живой прогресс — в TTY спиннер/строка состояния «Идёт анализ...» с активными задачами и elapsed (`mm:ss`), в не-TTY редкие строки старта/завершения задач и heartbeat раз в 15 сек. При ошибке показываются код выхода/сигнал и путь к логу `qa/.tmp/<task>.log` (логи `qa/.tmp` при ошибке сохраняются, при успехе удаляются без `--keep-tmp`); в логах и ошибках фиксируются попытки исправления.
+- Подсказки `qa init` обновлены на актуальный workflow: `qa analyze` → `qa validate` → `qa run --preset fast` → `qa report` (плюс запасной вариант `qa prompt generate --copy`).
+- Документация: `docs/USER_GUIDE.md` обновлён (workflow, `--task-timeout-ms`, прогресс/ошибки, `NO_COLOR`).
+- Проверки: `npm run build` — exit 0; `npx tsx --test tests/*.test.ts` — exit 0 (3/3); non-TTY `qa analyze --dry-run` — таймаут «без ограничения» и явный `--task-timeout-ms 1500` — «1500 мс»; fake opencode с exit 3 — exit 1, в stderr `exit 3` и `qa/.tmp/stack-routes.log`, лог сохранён; `--task-timeout-ms 120` — срабатывает таймаут; pty TTY-прогресс содержит «Идёт анализ...», elapsed и активные задачи; pty мастер `qa analyze` — компактное окно моделей, dry-run exit 0 без лишних пустых строк.
 
 ## Статус (Часть 8 — готова)
 - Интерактивный мастер `qa analyze` реализован в `src/wizard.ts` (`runAnalyzeWizard`, `promptAnalyzeNextAction`) и `src/analyze.ts` (`parseAnalyzeArgs`, `listOpencodeModels`, `parseOpencodeModels`) на встроенном Node readline/raw-mode; новых npm-зависимостей нет.

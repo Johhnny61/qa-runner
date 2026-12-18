@@ -3,12 +3,15 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { TestPlanSchema } from "./contracts/schema.js";
 import { RunnerConfigError } from "./engine/runner.js";
+import { createUi, truncateAnsi, type Ui } from "./ui.js";
 
 export const ANALYZE_DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 export const ANALYZE_DEFAULT_CONCURRENCY = 2;
 export const ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS = 2;
-export const ANALYZE_DEFAULT_TIMEOUT_MS = 120_000;
+/** 0 disables the per-worker time limit: opencode runs until it exits or fails. */
+export const ANALYZE_DEFAULT_TIMEOUT_MS = 0;
 export const ANALYZE_MODELS_TIMEOUT_MS = 5_000;
+const PROGRESS_HEARTBEAT_MS = 15_000;
 
 const TMP_REL = "qa/.tmp";
 const SCHEMA_REL = "qa/schema.json";
@@ -96,6 +99,7 @@ interface AnalysisTask {
   outputPath: string;
   outputRel: string;
   logPath: string;
+  logRel: string;
   prompt: string;
 }
 
@@ -177,7 +181,12 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
     const equals = arg.indexOf("=");
     const flag = arg.startsWith("--") && equals >= 0 ? arg.slice(0, equals) : arg;
     const inlineValue = arg.startsWith("--") && equals >= 0 ? arg.slice(equals + 1) : undefined;
-    if (flag === "--model" || flag === "--concurrency" || flag === "--max-fix-attempts") {
+    if (
+      flag === "--model" ||
+      flag === "--concurrency" ||
+      flag === "--max-fix-attempts" ||
+      flag === "--task-timeout-ms"
+    ) {
       let value = inlineValue;
       if (value === undefined) {
         index += 1;
@@ -195,8 +204,10 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
         options.model = value;
       } else if (flag === "--concurrency") {
         options.concurrency = parsePositiveInteger(flag, value, 1);
-      } else {
+      } else if (flag === "--max-fix-attempts") {
         options.maxFixAttempts = parsePositiveInteger(flag, value, 0);
+      } else {
+        options.timeoutMs = parsePositiveInteger(flag, value, 0);
       }
       continue;
     }
@@ -210,14 +221,30 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
 }
 
 function resolveTimeoutMs(options: AnalyzeOptions): number {
-  if (options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+  if (
+    options.timeoutMs !== undefined &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs >= 0
+  ) {
     return Math.floor(options.timeoutMs);
   }
   const fromEnv = process.env.QA_ANALYZE_TIMEOUT_MS;
-  if (fromEnv && /^\d+$/.test(fromEnv) && Number(fromEnv) > 0) {
-    return Number(fromEnv);
+  if (fromEnv !== undefined && /^\d+$/.test(fromEnv.trim())) {
+    const parsed = Number(fromEnv.trim());
+    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
   }
   return ANALYZE_DEFAULT_TIMEOUT_MS;
+}
+
+function formatTimeout(timeoutMs: number): string {
+  return timeoutMs > 0 ? `${timeoutMs}ms` : "без ограничения";
+}
+
+function formatExitStatus(code: number | null, signal: NodeJS.Signals | null): string {
+  const parts: string[] = [];
+  if (code !== null) parts.push(`exit ${code}`);
+  if (signal !== null) parts.push(`signal ${signal}`);
+  return parts.length > 0 ? parts.join(", ") : "exit null";
 }
 
 function resolveOpencodeCommand(options: AnalyzeOptions): string {
@@ -374,6 +401,9 @@ function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): An
   const stackRel = `${TMP_REL}/stack-routes.json`;
   const selectorsRel = `${TMP_REL}/selectors.json`;
   const flowsRel = `${TMP_REL}/flows.json`;
+  const stackLogRel = `${TMP_REL}/stack-routes.log`;
+  const selectorsLogRel = `${TMP_REL}/selectors.log`;
+  const flowsLogRel = `${TMP_REL}/flows.log`;
   const actionsText = schemaActions.join(", ");
 
   const stackPrompt = [
@@ -449,6 +479,7 @@ function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): An
       outputPath: resolve(tmpDir, "stack-routes.json"),
       outputRel: stackRel,
       logPath: resolve(tmpDir, "stack-routes.log"),
+      logRel: stackLogRel,
       prompt: stackPrompt,
     },
     {
@@ -456,6 +487,7 @@ function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): An
       outputPath: resolve(tmpDir, "selectors.json"),
       outputRel: selectorsRel,
       logPath: resolve(tmpDir, "selectors.log"),
+      logRel: selectorsLogRel,
       prompt: selectorsPrompt,
     },
     {
@@ -463,6 +495,7 @@ function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): An
       outputPath: resolve(tmpDir, "flows.json"),
       outputRel: flowsRel,
       logPath: resolve(tmpDir, "flows.log"),
+      logRel: flowsLogRel,
       prompt: flowsPrompt,
     },
   ];
@@ -599,15 +632,17 @@ function runOpencode(invocation: InvocationBase & { prompt: string; signal: Abor
     invocation.signal?.addEventListener("abort", onAbort, { once: true });
     if (invocation.signal?.aborted) onAbort();
 
-    timeoutTimer = setTimeout(() => {
-      if (settled) return;
-      timedOut = true;
-      killTree("SIGTERM");
-      killTimer = setTimeout(() => {
-        killTree("SIGKILL");
-      }, 1000);
-      forceTimer = setTimeout(() => finish(null, "SIGKILL"), 3000);
-    }, Math.max(1, invocation.timeoutMs));
+    if (invocation.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        killTree("SIGTERM");
+        killTimer = setTimeout(() => {
+          killTree("SIGKILL");
+        }, 1000);
+        forceTimer = setTimeout(() => finish(null, "SIGKILL"), 3000);
+      }, Math.max(1, invocation.timeoutMs));
+    }
   });
 }
 
@@ -681,13 +716,175 @@ function tailText(text: string, max = 800): string {
   return `...${trimmed.slice(trimmed.length - max)}`;
 }
 
+function formatElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+class AnalyzeProgress {
+  private readonly tty: boolean;
+  private readonly ui: Ui;
+  private readonly onProgress: ((message: string) => void) | undefined;
+  private readonly write: (text: string) => void;
+  private readonly startedAt = Date.now();
+  private readonly frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+  private readonly active = new Map<string, number>();
+  private total = 0;
+  private completed = 0;
+  private model = "";
+  private phaseLabel = "Идёт анализ...";
+  private frameIndex = 0;
+  private spinner: ReturnType<typeof setInterval> | undefined;
+  private heartbeat: ReturnType<typeof setInterval> | undefined;
+  private lineActive = false;
+  private stopped = false;
+  private readonly onProcessExit = (): void => {
+    if (this.tty && !this.stopped) process.stderr.write("\u001b[?25h");
+  };
+
+  constructor(options: { readonly onProgress?: ((message: string) => void) | undefined }) {
+    this.ui = createUi(process.stderr);
+    this.tty = Boolean(process.stderr.isTTY) && process.env.TERM !== "dumb";
+    this.onProgress = options.onProgress;
+    this.write = (text) => {
+      process.stderr.write(text);
+    };
+  }
+
+  start(total: number, concurrency: number, model: string, timeoutMs: number): void {
+    this.total = total;
+    this.completed = 0;
+    this.model = model;
+    this.phaseLabel = "Идёт анализ...";
+    this.emit(
+      `[analyze] ${total} изолированные задачи, concurrency=${Math.max(1, Math.min(concurrency, total))}, model=${model}, timeout=${formatTimeout(timeoutMs)}`,
+    );
+    if (this.tty) {
+      process.once("exit", this.onProcessExit);
+      this.write("\u001b[?25l");
+      this.render();
+      this.spinner = setInterval(() => {
+        this.frameIndex = (this.frameIndex + 1) % this.frames.length;
+        this.render();
+      }, 90);
+      this.spinner.unref();
+    } else {
+      this.heartbeat = setInterval(() => {
+        this.emit(this.plainStatus());
+      }, PROGRESS_HEARTBEAT_MS);
+      this.heartbeat.unref();
+    }
+  }
+
+  taskStart(id: string): void {
+    this.active.set(id, Date.now());
+    this.emit(`[analyze] ${id}: запуск opencode run (${this.model})`);
+    this.render();
+  }
+
+  taskDone(id: string, message: string): void {
+    this.active.delete(id);
+    this.completed += 1;
+    this.emit(message);
+    this.render();
+  }
+
+  taskFailed(id: string, message: string): void {
+    this.active.delete(id);
+    this.emit(message);
+    this.render();
+  }
+
+  beginFix(attempt: number, maxAttempts: number): void {
+    this.active.clear();
+    this.active.set(`fix-${attempt}`, Date.now());
+    this.phaseLabel = `Исправление qa validate (${attempt}/${maxAttempts})...`;
+    this.emit(`[analyze] qa validate: ошибка, точечное исправление ${attempt}/${maxAttempts}`);
+    this.render();
+  }
+
+  endFix(attempt: number, failed: boolean, statusText: string, logRel: string): void {
+    this.active.delete(`fix-${attempt}`);
+    this.phaseLabel = "Проверка qa/test-plan.json...";
+    if (failed) {
+      this.emit(`[analyze] исправление ${attempt}: ошибка opencode (${statusText}), лог: ${logRel}`);
+    } else {
+      this.emit(`[analyze] исправление ${attempt}: завершено`);
+    }
+    this.render();
+  }
+
+  setPhase(label: string): void {
+    this.phaseLabel = label;
+    this.active.clear();
+    this.render();
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.spinner !== undefined) {
+      clearInterval(this.spinner);
+      this.spinner = undefined;
+    }
+    if (this.heartbeat !== undefined) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+    }
+    if (this.tty) {
+      process.removeListener("exit", this.onProcessExit);
+      if (this.lineActive) this.write("\r\u001b[2K");
+      this.write("\u001b[?25h");
+      this.lineActive = false;
+    }
+  }
+
+  private emit(message: string): void {
+    if (this.onProgress !== undefined) {
+      this.onProgress(message);
+      return;
+    }
+    if (!this.tty) this.write(`${message}\n`);
+  }
+
+  private activeList(): string {
+    const ids = [...this.active.keys()];
+    return ids.length > 0 ? ids.join(", ") : "нет";
+  }
+
+  private plainStatus(): string {
+    const elapsed = formatElapsed(Date.now() - this.startedAt);
+    return `[analyze] ${this.phaseLabel} ${elapsed} · активны: ${this.activeList()} · готово ${this.completed}/${this.total}`;
+  }
+
+  private render(): void {
+    if (!this.tty || this.stopped) return;
+    const frame = this.frames[this.frameIndex] ?? "⠋";
+    const parts = [
+      `${this.ui.cyan(frame)} ${this.ui.bold(this.phaseLabel)}`,
+      this.ui.dim(formatElapsed(Date.now() - this.startedAt)),
+    ];
+    if (this.total > 0) {
+      parts.push(this.ui.dim(`активны: ${this.activeList()}`));
+      parts.push(this.ui.dim(`готово ${this.completed}/${this.total}`));
+    }
+    const rawColumns = process.stderr.columns;
+    const columns = rawColumns !== undefined && rawColumns > 0 ? rawColumns : 80;
+    const clipped = truncateAnsi(parts.join(" · "), Math.max(20, columns - 1));
+    this.write(`\r\u001b[2K${clipped}`);
+    this.lineActive = true;
+  }
+}
+
 async function executeTask(
   task: AnalysisTask,
   base: InvocationBase,
   signal: AbortSignal | undefined,
-  onProgress: ((message: string) => void) | undefined,
+  progress: AnalyzeProgress,
 ): Promise<unknown> {
-  onProgress?.(`[analyze] ${task.id}: запуск opencode run (${base.model})`);
+  progress.taskStart(task.id);
   const result = await runOpencode({
     command: base.command,
     model: base.model,
@@ -743,38 +940,47 @@ async function executeTask(
     } catch {
       // The worker's own file is already present; continue.
     }
-    onProgress?.(
+    progress.taskDone(
+      task.id,
       `[analyze] ${task.id}: готово${result.timedOut ? " (ответ получен до таймаута)" : ""}`,
     );
     return parsed;
   }
 
+  const logNote = `лог: ${task.logRel}`;
   if (result.spawnError) {
-    throw new Error(`failed to start opencode (${base.command}): ${result.spawnError}`);
+    progress.taskFailed(task.id, `[analyze] ${task.id}: ошибка запуска (${logNote})`);
+    throw new Error(`failed to start opencode (${base.command}): ${result.spawnError} (${logNote})`);
   }
   if (result.timedOut) {
-    throw new Error(`opencode run timed out after ${base.timeoutMs}ms for task ${task.id}`);
+    progress.taskFailed(task.id, `[analyze] ${task.id}: таймаут ${base.timeoutMs}ms (${logNote})`);
+    throw new Error(`opencode run timed out after ${base.timeoutMs}ms for task ${task.id} (${logNote})`);
   }
   if (result.aborted) {
-    throw new Error(`opencode run was cancelled for task ${task.id}`);
+    progress.taskFailed(task.id, `[analyze] ${task.id}: отменено (${logNote})`);
+    throw new Error(`opencode run was cancelled for task ${task.id} (${logNote})`);
   }
-  if (result.code !== 0) {
+  if (result.code !== 0 || result.signal !== null) {
+    const status = formatExitStatus(result.code, result.signal);
     const details = tailText(result.stderr) || tailText(result.stdout);
+    progress.taskFailed(task.id, `[analyze] ${task.id}: ошибка opencode (${status}), ${logNote}`);
     throw new Error(
-      `opencode run failed for task ${task.id} (exit ${result.code ?? "null"})${details ? `: ${details}` : ""}`,
+      `opencode run failed for task ${task.id} (${status}), ${logNote}${details ? `: ${details}` : ""}`,
     );
   }
   if (hadInvalidFile) {
-    throw new Error(`worker ${task.id} wrote invalid JSON to ${task.outputRel}`);
+    progress.taskFailed(task.id, `[analyze] ${task.id}: некорректный JSON (${logNote})`);
+    throw new Error(`worker ${task.id} wrote invalid JSON to ${task.outputRel} (${logNote})`);
   }
-  throw new Error(`worker ${task.id} did not write ${task.outputRel}`);
+  progress.taskFailed(task.id, `[analyze] ${task.id}: файл не создан (${logNote})`);
+  throw new Error(`worker ${task.id} did not write ${task.outputRel} (${logNote})`);
 }
 
 async function runAnalysisTasks(
   tasks: readonly AnalysisTask[],
   base: InvocationBase,
   concurrency: number,
-  onProgress: ((message: string) => void) | undefined,
+  progress: AnalyzeProgress,
 ): Promise<unknown[]> {
   const controller = new AbortController();
   const results: unknown[] = new Array(tasks.length);
@@ -789,7 +995,7 @@ async function runAnalysisTasks(
       if (index >= tasks.length) return;
       const task = tasks[index]!;
       try {
-        results[index] = await executeTask(task, base, controller.signal, onProgress);
+        results[index] = await executeTask(task, base, controller.signal, progress);
       } catch (error) {
         if (firstError === undefined) {
           firstError = error;
@@ -1452,28 +1658,29 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
     cwd,
     timeoutMs,
   };
+  const progress = new AnalyzeProgress({ onProgress });
 
   let tmpRemoved = false;
+  let succeeded = false;
   let outcome: AnalyzeResult | undefined;
   try {
     await rm(tmpDir, { recursive: true, force: true });
     await mkdir(tmpDir, { recursive: true });
-    onProgress?.(
-      `[analyze] ${tasks.length} изолированные задачи, concurrency=${Math.max(1, Math.min(concurrency, tasks.length))}, model=${model}, timeout=${timeoutMs}ms`,
-    );
+    progress.start(tasks.length, concurrency, model, timeoutMs);
 
-    const results = await runAnalysisTasks(tasks, base, concurrency, onProgress);
+    const results = await runAnalysisTasks(tasks, base, concurrency, progress);
+    progress.setPhase("Сборка и проверка qa/test-plan.json...");
     const assembled = assemblePlan(schema, results[0], results[1], results[2]);
     await writeFile(planPath, `${JSON.stringify(assembled.plan, null, 2)}\n`, "utf8");
 
     let validation = await validatePlanFile(planPath);
     let fixAttemptsUsed = 0;
+    const fixLogs: string[] = [];
+    const fixFailureNotes: string[] = [];
     while (!validation.ok && fixAttemptsUsed < maxFixAttempts) {
       fixAttemptsUsed += 1;
+      progress.beginFix(fixAttemptsUsed, maxFixAttempts);
       const errorText = validation.errors.join("\n");
-      onProgress?.(
-        `[analyze] qa validate: ошибка, точечное исправление ${fixAttemptsUsed}/${maxFixAttempts}`,
-      );
       const fixPrompt = [
         `qa validate failed for ${PLAN_REL}. Fix this file using only this validator error:`,
         errorText,
@@ -1486,12 +1693,14 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
         prompt: fixPrompt,
         signal: undefined,
       });
+      const fixLogRel = `${TMP_REL}/fix-${fixAttemptsUsed}.log`;
       const fixLog = [
         `fix attempt: ${fixAttemptsUsed}/${maxFixAttempts}`,
         `model: ${base.model}`,
         `timeoutMs: ${base.timeoutMs}`,
         `durationMs: ${fixResult.durationMs}`,
         `exitCode: ${fixResult.code ?? "null"}`,
+        `signal: ${fixResult.signal ?? "null"}`,
         `timedOut: ${fixResult.timedOut}`,
         `spawnError: ${fixResult.spawnError ?? ""}`,
         "--- prompt ---",
@@ -1502,11 +1711,25 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
         fixResult.stderr,
         "",
       ].join("\n");
+      fixLogs.push(fixLogRel);
       try {
         await writeFile(resolve(tmpDir, `fix-${fixAttemptsUsed}.log`), fixLog, "utf8");
       } catch {
         // Ignore log write failures.
       }
+      const fixFailed =
+        fixResult.spawnError !== null ||
+        fixResult.timedOut ||
+        fixResult.aborted ||
+        fixResult.code !== 0 ||
+        fixResult.signal !== null;
+      const fixStatus = fixResult.spawnError !== null
+        ? `spawn error: ${fixResult.spawnError}`
+        : fixResult.timedOut
+          ? `timeout ${base.timeoutMs}ms`
+          : formatExitStatus(fixResult.code, fixResult.signal);
+      if (fixFailed) fixFailureNotes.push(`${fixLogRel}: ${fixStatus}`);
+      progress.endFix(fixAttemptsUsed, fixFailed, fixStatus, fixLogRel);
 
       validation = await validatePlanFile(planPath);
       if (!validation.ok) {
@@ -1523,8 +1746,12 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
 
     if (!validation.ok) {
       const details = validation.errors.slice(0, 20).join("\n");
+      const notes: string[] = [];
+      if (fixLogs.length > 0) notes.push(`Логи исправлений: ${fixLogs.join(", ")}`);
+      if (fixFailureNotes.length > 0) notes.push(`Ошибки opencode: ${fixFailureNotes.join("; ")}`);
+      const logNotes = notes.length > 0 ? `\n${notes.join("\n")}` : "";
       throw new RunnerConfigError(
-        `${PLAN_REL} is invalid after ${fixAttemptsUsed} fix attempt(s):\n${details}`,
+        `${PLAN_REL} is invalid after ${fixAttemptsUsed} fix attempt(s):\n${details}${logNotes}`,
       );
     }
 
@@ -1557,8 +1784,10 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
       },
       tmpRemoved: false,
     };
+    succeeded = true;
   } finally {
-    if (!keepTmp) {
+    progress.stop();
+    if (!keepTmp && succeeded) {
       try {
         await rm(tmpDir, { recursive: true, force: true });
         tmpRemoved = true;

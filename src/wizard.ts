@@ -11,14 +11,11 @@ import {
   type QaConfigMatrixStrategy,
   type QaProjectConfig,
 } from "./projectConfig.js";
+import { createUi, truncateAnsi } from "./ui.js";
 
 const BASE_DEVICES = ["ios-phone", "android-phone", "desktop", "ipad", "android-tablet"] as const;
 
-const RESET = "\x1b[0m";
-const BOLD = "\x1b[1m";
-const DIM = "\x1b[2m";
-const RED = "\x1b[31m";
-const CYAN = "\x1b[36m";
+const ui = createUi(process.stdout);
 const CLEAR_LINE = "\x1b[2K";
 const HIDE_CURSOR = "\x1b[?25l";
 const SHOW_CURSOR = "\x1b[?25h";
@@ -91,16 +88,20 @@ function rawPrompt<T>(
   stdout.write(HIDE_CURSOR);
 
   let rendered = 0;
-  const render = (): void => {
-    const lines = buildLines();
-    if (rendered > 0) stdout.write(`\x1b[${rendered}A`);
-    for (const line of lines) stdout.write(`${CLEAR_LINE}${line}\n`);
-    if (lines.length < rendered) {
-      for (let index = lines.length; index < rendered; index += 1) {
-        stdout.write(`${CLEAR_LINE}\n`);
-      }
-      stdout.write(`\x1b[${rendered - lines.length}A`);
+  const clearRendered = (): void => {
+    if (rendered > 0) {
+      stdout.write(`\x1b[${rendered}A\r\x1b[J`);
+      rendered = 0;
+    } else {
+      stdout.write("\r\x1b[2K");
     }
+  };
+  const render = (): void => {
+    const rawColumns = stdout.columns;
+    const columns = rawColumns !== undefined && rawColumns > 0 ? rawColumns : 80;
+    const lines = buildLines().map((line) => truncateAnsi(line, Math.max(20, columns - 1)));
+    clearRendered();
+    for (const line of lines) stdout.write(`${CLEAR_LINE}${line}\r\n`);
     rendered = lines.length;
   };
 
@@ -113,10 +114,8 @@ function rawPrompt<T>(
         // Terminal may already be gone.
       }
       stdin.pause();
-      if (rendered > 0) stdout.write(`\x1b[${rendered}A`);
-      for (let index = 0; index < rendered; index += 1) stdout.write(`${CLEAR_LINE}\n`);
+      clearRendered();
       stdout.write(SHOW_CURSOR);
-      rendered = 0;
     };
     const finish = (value: T): void => {
       cleanup();
@@ -143,40 +142,72 @@ function rawPrompt<T>(
   });
 }
 
-async function selectOne(title: string, options: readonly Option[], initialIndex: number): Promise<string> {
+interface SelectSettings {
+  readonly maxVisible?: number;
+  readonly subtitle?: string;
+}
+
+async function selectOne(
+  title: string,
+  options: readonly Option[],
+  initialIndex: number,
+  settings: SelectSettings = {},
+): Promise<string> {
   let index = Math.min(Math.max(initialIndex, 0), options.length - 1);
-  const value = await rawPrompt(
-    () => [
-      `${BOLD}${title}${RESET}`,
-      ...options.map((option, optionIndex) =>
-        optionIndex === index
-          ? `${CYAN}>${RESET} ${BOLD}${option.label}${RESET}`
-          : `  ${option.label}`,
-      ),
-      `${DIM}↑/↓ — выбор, Enter — подтвердить, Esc — отмена${RESET}`,
-    ],
-    (key, text) => {
-      if (key.name === "up" || key.name === "k") {
-        index = (index - 1 + options.length) % options.length;
-        return undefined;
+  const maxVisible =
+    settings.maxVisible !== undefined && settings.maxVisible > 0
+      ? Math.min(settings.maxVisible, options.length)
+      : options.length;
+  let viewStart = 0;
+  const windowStart = (): number => {
+    if (maxVisible >= options.length) return 0;
+    if (index < viewStart) viewStart = index;
+    else if (index >= viewStart + maxVisible) viewStart = index - maxVisible + 1;
+    viewStart = Math.min(Math.max(0, viewStart), options.length - maxVisible);
+    return viewStart;
+  };
+  const buildLines = (): string[] => {
+    const lines: string[] = [];
+    const counter =
+      maxVisible < options.length ? ui.dim(` · ${index + 1}/${options.length}`) : "";
+    lines.push(`${ui.bold(title)}${counter}`);
+    if (settings.subtitle) lines.push(ui.dim(settings.subtitle));
+    const start = windowStart();
+    const end = Math.min(options.length, start + maxVisible);
+    if (start > 0) lines.push(ui.dim(`  … ещё ${start} выше`));
+    for (let optionIndex = start; optionIndex < end; optionIndex += 1) {
+      const option = options[optionIndex]!;
+      if (optionIndex === index) {
+        lines.push(`${ui.cyan(">")} ${ui.bold(option.label)}`);
+      } else {
+        lines.push(`  ${option.label}`);
       }
-      if (key.name === "down" || key.name === "j") {
-        index = (index + 1) % options.length;
-        return undefined;
-      }
-      if (key.name === "return" || key.name === "enter") {
-        return options[index]?.value;
-      }
-      if (/^[1-9]$/.test(text)) {
-        const digit = Number(text) - 1;
-        if (digit < options.length) {
-          index = digit;
-          return options[digit]?.value;
-        }
-      }
+    }
+    if (end < options.length) lines.push(ui.dim(`  … ещё ${options.length - end} ниже`));
+    lines.push(ui.dim("↑/↓ — выбор, Enter — подтвердить, Esc — отмена"));
+    return lines;
+  };
+  const value = await rawPrompt(buildLines, (key, text) => {
+    if (key.name === "up" || key.name === "k") {
+      index = (index - 1 + options.length) % options.length;
       return undefined;
-    },
-  );
+    }
+    if (key.name === "down" || key.name === "j") {
+      index = (index + 1) % options.length;
+      return undefined;
+    }
+    if (key.name === "return" || key.name === "enter") {
+      return options[index]?.value;
+    }
+    if (/^[1-9]$/.test(text)) {
+      const digit = Number(text) - 1;
+      if (digit < options.length) {
+        index = digit;
+        return options[digit]?.value;
+      }
+    }
+    return undefined;
+  });
   const chosen = options.find((option) => option.value === value);
   console.log(`${title}: ${chosen?.label ?? value}`);
   return value;
@@ -216,14 +247,14 @@ async function selectMany(
 
   const picked = await rawPrompt(
     () => [
-      `${BOLD}${title}${RESET}`,
+      ui.bold(title),
       ...options.map((option, optionIndex) => {
-        const cursor = optionIndex === index ? `${CYAN}>${RESET}` : " ";
+        const cursor = optionIndex === index ? ui.cyan(">") : " ";
         const checked = selected.has(option.value) ? "x" : " ";
-        const label = optionIndex === index ? `${BOLD}${option.label}${RESET}` : option.label;
+        const label = optionIndex === index ? ui.bold(option.label) : option.label;
         return `${cursor} [${checked}] ${label}`;
       }),
-      error ? `${RED}${error}${RESET}` : `${DIM}Пробел — отметить, Enter — готово, Esc — отмена${RESET}`,
+      error ? ui.red(error) : ui.dim("Пробел — отметить, Enter — готово, Esc — отмена"),
     ],
     (key, text) => {
       if (key.name === "up" || key.name === "k") {
@@ -310,7 +341,7 @@ async function askUrl(question: string, defaultValue: string): Promise<string> {
   for (;;) {
     const value = await askText(question, defaultValue);
     if (isHttpUrl(value)) return value;
-    console.log(`  ${RED}Нужен корректный http(s) URL, например http://localhost:5173${RESET}`);
+    console.log(`  ${ui.red("Нужен корректный http(s) URL, например http://localhost:5173")}`);
   }
 }
 
@@ -318,7 +349,7 @@ async function askModel(question: string, defaultValue: string): Promise<string>
   for (;;) {
     const value = await askText(question, defaultValue);
     if (/^\S+\/\S+$/.test(value)) return value;
-    console.log(`  ${RED}Нужен формат <provider/model>, например ${ANALYZE_DEFAULT_MODEL}${RESET}`);
+    console.log(`  ${ui.red(`Нужен формат <provider/model>, например ${ANALYZE_DEFAULT_MODEL}`)}`);
   }
 }
 
@@ -359,8 +390,8 @@ export async function runWizard(options: {
   const detection = await detectProject(cwd);
 
   console.log("");
-  console.log(`${BOLD}Мастер qa run${RESET} ${DIM}(Esc или Ctrl+C — отмена)${RESET}`);
-  console.log("");
+  console.log(`${ui.bold("Мастер qa run")} ${ui.dim("(Esc или Ctrl+C — отмена)")}`);
+  console.log(ui.separator(58));
 
   const initialTarget =
     config?.targetType === "vite-pwa" || config?.targetType === "web-url"
@@ -464,7 +495,7 @@ export async function runWizard(options: {
 
   console.log("");
   console.log(
-    `${BOLD}Итог:${RESET} ${targetType}, ${devices.join(",")}, ${orientation}, ${matrix}` +
+    `${ui.bold("Итог:")} ${targetType}, ${devices.join(",")}, ${orientation}, ${matrix}` +
       `${explore ? ", explore" : ""}${headed ? ", headed" : ""}${recordAll ? ", record-all" : ""}`,
   );
   return { config: result, save };
@@ -478,9 +509,9 @@ export async function runAnalyzeWizard(options: {
 }): Promise<AnalyzeWizardResult> {
   const { cwd, defaults } = options;
   console.log("");
-  console.log(`${BOLD}Мастер qa analyze${RESET} ${DIM}(Esc или Ctrl+C — отмена)${RESET}`);
-  console.log("");
-  console.log(`${DIM}Получаю список моделей: opencode models…${RESET}`);
+  console.log(`${ui.bold("Мастер qa analyze")} ${ui.dim("(Esc или Ctrl+C — отмена)")}`);
+  console.log(ui.separator(58));
+  console.log(ui.dim("Получаю список моделей: opencode models…"));
   const listed = await listOpencodeModels({
     cwd,
     ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
@@ -488,7 +519,7 @@ export async function runAnalyzeWizard(options: {
   if (listed.fallback) {
     const reason = listed.error ? ` (${listed.error})` : "";
     console.log(
-      `${DIM}Список моделей недоступен${reason}: доступны модель по умолчанию и ручной ввод.${RESET}`,
+      ui.dim(`Список моделей недоступен${reason}: доступны модель по умолчанию и ручной ввод.`),
     );
   }
 
@@ -506,7 +537,10 @@ export async function runAnalyzeWizard(options: {
     0,
     modelOptions.findIndex((option) => option.value === initialModel),
   );
-  let model = await selectOne("Модель", modelOptions, modelIndex);
+  let model = await selectOne("Модель", modelOptions, modelIndex, {
+    maxVisible: 7,
+    subtitle: `Выбор модели для анализа · доступно: ${listed.models.length}`,
+  });
   if (model === manualModelValue) {
     model = await askModel("Модель (<provider/model>)", initialModel);
   }
@@ -569,7 +603,7 @@ export async function runAnalyzeWizard(options: {
 
   console.log("");
   console.log(
-    `${BOLD}Итог:${RESET} модель=${model}, concurrency=${concurrency}, ` +
+    `${ui.bold("Итог:")} модель=${model}, concurrency=${concurrency}, ` +
       `max-fix-attempts=${maxFixAttempts}, режим=${dryRun ? "dry-run" : "обычный"}, ` +
       `keep-tmp=${keepTmp ? "да" : "нет"}`,
   );
