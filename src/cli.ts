@@ -8,9 +8,12 @@ import {
   ANALYZE_DEFAULT_CONCURRENCY,
   ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
   ANALYZE_DEFAULT_MODEL,
+  ensureOpencodeAvailable,
+  inspectOpencode,
   parseAnalyzeArgs,
   runAnalyze,
   type AnalyzeOptions,
+  type OpencodeAvailability,
 } from "./analyze.js";
 import { writeJsonSchema } from "./contracts/exportJsonSchema.js";
 import { TestPlanSchema } from "./contracts/schema.js";
@@ -55,12 +58,15 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa --help
 
 Команды:
-  qa init [--force]
+  qa init [--force] [--opencode-config | --no-opencode-config]
       Подготовить текущую папку: определить Vite/PWA по package.json и vite.config
       (иначе режим web-url с подсказкой), создать qa/schema.json и qa/config.json
       с дефолтами (devices, orientation, serverCommand, baseUrl, disabledModules),
-      добавить qa/.runs/ в .gitignore. Существующий qa/config.json не перезаписывается
-      без --force; test-plan.json не изменяется.
+      добавить qa/.runs/ в .gitignore и создать безопасный шаблон opencode.json(c)
+      для headless qa analyze (правила ask/deny для *.env и секретов).
+      Существующие qa/config.json и opencode.json(c) сохраняются без --force;
+      test-plan.json не изменяется. --no-opencode-config пропускает создание
+      OpenCode-конфига (статус skipped); --opencode-config включает его явно.
 
   qa prompt <generate|update|fix> [--copy]
       Вывести чистый plain-text промт для ИИ с реальными путями к текущей папке
@@ -75,6 +81,13 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
 
   qa export-schema [--out <dir>]
       Записать актуальную JSON-схему в <dir>/schema.json (по умолчанию qa/).
+
+  qa doctor [--install-opencode] [--no-interactive]
+      Проверить наличие opencode CLI в PATH и известных каталогах
+      (~/.opencode/bin и др.), показать путь и версию opencode --version.
+      Если CLI не найден: в TTY или с --install-opencode предложит/выполнит
+      установку через brew или официальный скрипт; без --install-opencode
+      в не-TTY/--no-interactive вернёт ошибку с инструкцией.
 
   qa run [plan] [опции]
       Запустить план (по умолчанию qa/test-plan.json, затем test-plan.json).
@@ -125,6 +138,10 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
       3 изолированные задачи в qa/.tmp/ (stack-routes.json, selectors.json,
       flows.json), локальная сборка qa/test-plan.json по qa/schema.json,
       проверка qa validate и точечные исправления по тексту ошибки валидатора.
+      Перед запуском проверяет opencode в PATH и ~/.opencode/bin и др.;
+      если CLI не найден, в TTY спросит подтверждение установки (brew или
+      официальный скрипт), а в не-TTY/--no-interactive вернёт инструкцию и код 2.
+      Флаг --install-opencode разрешает автоустановку без вопроса (для CI/скриптов).
 
       Интерактивный мастер (только в TTY):
         qa analyze --wizard (или -i)  модель, concurrency, max-fix-attempts,
@@ -144,8 +161,10 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
                                     (0 или не задано — без ограничения)
         --keep-tmp                  Не удалять qa/.tmp/ после завершения
         --dry-run                   Показать план задач без вызовов opencode и записи файлов
+        --install-opencode          Установить opencode, если он не найден (brew или
+                                    официальный скрипт), без интерактивного вопроса
         --wizard, -i                Запустить интерактивный мастер (только TTY)
-        --no-interactive            Явно запретить мастер
+        --no-interactive            Явно запретить мастер и вопросы установки
 
   qa report [опции]
       Напечатать путь report.html и открыть его в браузере ОС.
@@ -167,9 +186,11 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa run --preset full --max-combinations 120
   qa run --devices mobile,tablets --orientation both --matrix pairwise
   qa run --flow login-flow --url https://staging.example.test --headed --record-all
+  qa doctor
   qa analyze --dry-run
   qa analyze --wizard
   qa analyze --no-interactive --model opencode/deepseek-v4.1-flash-free --concurrency 2
+  qa analyze --install-opencode
   qa analyze --task-timeout-ms 300000
   qa prompt update
   qa prompt fix --copy
@@ -239,9 +260,24 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
                               воркер работает до завершения или ошибки)
   --keep-tmp                  Не удалять qa/.tmp/ после завершения
   --dry-run                   Показать задачи и пути без вызовов opencode и записи
+  --install-opencode          Если opencode не найден — установить через brew
+                              (если доступен) или официальный скрипт установки
+                              (curl -fsSL https://opencode.ai/v2/install | bash)
+                              без интерактивного подтверждения
   --wizard, -i                Запустить интерактивный мастер (только TTY)
-  --no-interactive            Не запускать мастер
+  --no-interactive            Не запускать мастер и не задавать вопросов установки
   -h, --help                  Показать эту справку
+
+Проверка opencode:
+  Перед анализом (кроме --dry-run) opencode ищется в PATH и известных
+  каталогах (~/.opencode/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin),
+  затем проверяется opencode --version. Если CLI не найден:
+    - в TTY без --no-interactive: запрашивается подтверждение установки;
+    - в не-TTY или с --no-interactive без --install-opencode: ошибка с
+      инструкцией (код 2), без зависания и без установки;
+    - с --install-opencode: установка выполняется автоматически, после чего
+      путь добавляется в PATH для воркеров и перепроверяется opencode --version.
+  После запуска в сводке выводится статус OpenCode: found|installed и версия/путь.
 
 Задачи в qa/.tmp/ (каждый воркер пишет только свой файл):
   stack-routes.json           package.json, vite.config, маршруты, API
@@ -253,6 +289,27 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
 В конце печатается краткий итог и список недостающих data-testid.
 
 Коды выхода: 0 — успех, 1 — ошибка выполнения/opencode, 2 — ошибка аргументов или конфигурации.`;
+
+const DOCTOR_USAGE = `qa doctor — проверка окружения для qa analyze
+
+Использование:
+  qa doctor [--install-opencode] [--no-interactive]
+
+Проверяет:
+  opencode CLI в PATH и известных каталогах (~/.opencode/bin, ~/.local/bin,
+  /opt/homebrew/bin, /usr/local/bin), путь и версию через opencode --version.
+
+Опции:
+  --install-opencode    Если opencode не найден — установить через brew
+                        (если доступен) или официальный скрипт установки
+                        (curl -fsSL https://opencode.ai/v2/install | bash)
+  --no-interactive      Не задавать вопросов подтверждения; без
+                        --install-opencode при отсутствии opencode вернуть ошибку
+  -h, --help            Показать эту справку
+
+В TTY без --no-interactive при отсутствии opencode запрашивается подтверждение.
+После установки проверяется opencode --version, путь добавляется в PATH.
+Коды выхода: 0 — opencode найден/установлен, 1 — ошибка выполнения, 2 — ошибка аргументов или opencode не найден.`;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -270,20 +327,48 @@ function joinRelativePath(...parts: string[]): string {
     .join("/");
 }
 
+const INIT_USAGE = `qa init — подготовка проекта к запуску QA
+
+Использование:
+  qa init [--force] [--opencode-config | --no-opencode-config]
+
+Создаёт:
+  qa/schema.json              JSON-схема плана
+  qa/config.json              дефолты проекта (Vite/PWA или web-url)
+  opencode.json(c)            безопасный шаблон OpenCode для headless qa analyze
+                              (по умолчанию; ask/deny для *.env и секретов)
+  .gitignore                  добавляет qa/.runs/
+
+Опции:
+  --opencode-config           создать OpenCode-конфиг, если его ещё нет (режим по умолчанию)
+  --no-opencode-config        не создавать OpenCode-конфиг (статус skipped)
+  --skip-opencode-config      алиас для --no-opencode-config
+  --force                     перезаписать существующие qa/config.json и OpenCode-конфиг
+  -h, --help                  показать эту справку
+
+Существующие qa/config.json и opencode.json(c) сохраняются без --force
+(статус preserved); test-plan.json не изменяется.
+Коды выхода: 0 — успех, 1 — ошибка выполнения, 2 — ошибка аргументов или конфигурации.`;
+
 async function initCommand(args: readonly string[]): Promise<number> {
   let force = false;
+  let opencodeConfig = true;
   for (const arg of args) {
     if (arg === "--force") {
       force = true;
+    } else if (arg === "--opencode-config") {
+      opencodeConfig = true;
+    } else if (arg === "--no-opencode-config" || arg === "--skip-opencode-config") {
+      opencodeConfig = false;
     } else if (arg === "-h" || arg === "--help") {
-      console.log("Usage: qa init [--force]\n  Creates qa/schema.json and qa/config.json, adds qa/.runs/ to .gitignore.\n  --force overwrites an existing qa/config.json (test-plan.json is never overwritten).");
+      console.log(INIT_USAGE);
       return EXIT_OK;
     } else {
-      console.error(`Unknown option for qa init: ${arg}\nUsage: qa init [--force]`);
+      console.error(`Unknown option for qa init: ${arg}\n${INIT_USAGE}`);
       return EXIT_CONFIG;
     }
   }
-  const result = await initProject(process.cwd(), { force });
+  const result = await initProject(process.cwd(), { force, opencodeConfig });
   const detection = result.detection;
   console.log(`${outUi.bold("Тип проекта:")} ${detection.targetType} (${detection.reason})`);
   if (detection.targetType === "web-url") {
@@ -302,6 +387,17 @@ async function initCommand(args: readonly string[]): Promise<number> {
       `${outUi.bold("Config:")} ${displayPath(result.configPath)} already exists (preserved; use --force to overwrite)`,
     );
   }
+  const opencodeAction =
+    result.opencodeConfigStatus === "created"
+      ? result.opencodeConfigExisted
+        ? "created; overwritten with --force"
+        : "created"
+      : result.opencodeConfigStatus === "preserved"
+        ? "preserved; use --force to overwrite"
+        : "skipped";
+  console.log(
+    `${outUi.bold("OpenCode config:")} ${displayPath(result.opencodeConfigPath)} (${opencodeAction})`,
+  );
   if (result.existingPlans.length > 0) {
     console.log(`${outUi.bold("Existing plan preserved:")} ${result.existingPlans.join(", ")}`);
   }
@@ -859,6 +955,42 @@ async function runCommand(args: readonly string[]): Promise<number> {
   return summary.exitCode;
 }
 
+function formatOpencodeSummary(status: OpencodeAvailability): string {
+  const parts: string[] = [status.status];
+  if (status.version !== undefined) parts.push(`version ${status.version}`);
+  if (status.path !== undefined) parts.push(`path ${status.path}`);
+  return parts.join(", ");
+}
+
+async function doctorCommand(args: readonly string[]): Promise<number> {
+  let installOpencode = false;
+  let noInteractive = false;
+  for (const arg of args) {
+    if (arg === "--install-opencode") {
+      installOpencode = true;
+    } else if (arg === "--no-interactive") {
+      noInteractive = true;
+    } else if (arg === "-h" || arg === "--help") {
+      console.log(DOCTOR_USAGE);
+      return EXIT_OK;
+    } else {
+      console.error(`Unknown option for qa doctor: ${arg}\n${DOCTOR_USAGE}`);
+      return EXIT_CONFIG;
+    }
+  }
+  const tty = isWizardSupported();
+  const status = await ensureOpencodeAvailable({
+    cwd: process.cwd(),
+    installOpencode,
+    noInteractive,
+    interactive: tty,
+    onStatus: (message) => console.log(message),
+  });
+  console.log(`OpenCode: ${formatOpencodeSummary(status)}`);
+  console.log("qa doctor: OK");
+  return EXIT_OK;
+}
+
 async function analyzeCommand(args: readonly string[]): Promise<number> {
   let parsed;
   try {
@@ -877,6 +1009,25 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
 
   let options: AnalyzeOptions = { ...parsed.options };
   const tty = isWizardSupported();
+  let opencodeStatus: OpencodeAvailability;
+  if (options.dryRun === true) {
+    opencodeStatus = await inspectOpencode({
+      cwd: process.cwd(),
+      ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
+    });
+  } else {
+    opencodeStatus = await ensureOpencodeAvailable({
+      cwd: process.cwd(),
+      ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
+      installOpencode: options.installOpencode === true,
+      noInteractive: parsed.noInteractive,
+      interactive: tty,
+      onStatus: (message) => console.log(message),
+    });
+    if (opencodeStatus.path !== undefined) {
+      options = { ...options, opencodeBin: opencodeStatus.path };
+    }
+  }
   const shouldWizard = !parsed.noInteractive && (parsed.wizard || args.length === 0);
   if (shouldWizard) {
     if (!tty) {
@@ -887,7 +1038,7 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
       try {
         const wizard = await runAnalyzeWizard({
           cwd: process.cwd(),
-          defaults: parsed.options,
+          defaults: options,
         });
         options = { ...options, ...wizard };
       } catch (error) {
@@ -908,6 +1059,7 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
   if (result.dryRun) {
     console.log("[dry-run] Вызовы opencode run и запись файлов не выполнялись.");
     console.log(`  Модель: ${result.model}`);
+    console.log(`  OpenCode: ${formatOpencodeSummary(opencodeStatus)}`);
     console.log(`  Concurrency: ${result.concurrency}, max-fix-attempts: ${result.maxFixAttempts}`);
     console.log(
       `  Timeout на шаг: ${result.timeoutMs > 0 ? `${result.timeoutMs} мс` : "без ограничения"}`,
@@ -929,6 +1081,7 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
       `исправлений: ${result.fixAttemptsUsed}/${result.maxFixAttempts}; ` +
       `проверок qa validate: ${result.validationAttempts}`,
   );
+  console.log(`OpenCode: ${formatOpencodeSummary(opencodeStatus)}`);
   console.log(
     `Найдено: маршрутов ${result.stats.routes}, API ${result.stats.api}, ` +
       `data-testid ${result.stats.testIds}, flows ${result.flows}`,
@@ -985,6 +1138,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         return await validatePlan(args);
       case "export-schema":
         return await exportSchema(args);
+      case "doctor":
+        return await doctorCommand(args);
       case "run":
         return await runCommand(args);
       case "analyze":

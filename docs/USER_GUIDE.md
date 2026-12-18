@@ -18,7 +18,7 @@ npm link
 Базовый цикл в папке проекта:
 
 ```bash
-qa init                      # определить стек, создать qa/config.json, qa/schema.json и запись в .gitignore
+qa init                      # определить стек, создать qa/config.json, qa/schema.json, opencode.json и запись в .gitignore
 qa analyze                   # автоанализ через opencode и сборка qa/test-plan.json (в TTY — мастер)
 qa validate qa/test-plan.json # проверить план (обычно уже сделано внутри qa analyze)
 qa run --preset fast         # быстрый прогон: ios-phone + android-phone, portrait, matrix smoke
@@ -33,7 +33,9 @@ qa report                    # открыть qa/.runs/latest/report.html
 - создаёт папку `qa/` и записывает актуальную схему `qa/schema.json`;
 - создаёт `qa/config.json` с дефолтами: `devices: ["all"]`, `orientation: "portrait"`, `serverCommand`, `baseUrl`, `disabledModules: []` (плюс `targetType`);
 - безопасно добавляет `qa/.runs/` в `.gitignore`, если такой строки ещё нет;
-- не перезаписывает существующий `qa/config.json` без `qa init --force` и никогда не изменяет `test-plan.json`;
+- по умолчанию создаёт безопасный шаблон OpenCode `opencode.json` для headless-запусков `qa analyze`, если конфига ещё нет: правила `ask`/`deny` для `*.env`, ключей и секретов (`*.pem`, `*.key`, `*secret*`, `credentials`), чтобы ключи не утекали в модель; поддерживаются и существующие `opencode.jsonc` / `.opencode/opencode.json(c)` — они сохраняются без `--force`;
+- флаги `--opencode-config` (явно включить, режим по умолчанию) и `--no-opencode-config` / `--skip-opencode-config` (пропустить, статус `skipped`); в сводке явно печатается статус `created` / `preserved` / `skipped`;
+- не перезаписывает существующий `qa/config.json` или OpenCode-конфиг без `qa init --force` и никогда не изменяет `test-plan.json`;
 - печатает актуальные следующие шаги: `qa analyze`, `qa validate`, `qa run --preset fast`, `qa report` (и запасной вариант с `qa prompt generate --copy`).
 
 План по умолчанию ищется в `qa/test-plan.json`, затем в корневом `test-plan.json` (для совместимости). Путь можно задать явно: `qa run path/to/plan.json`. Команда `qa validate` без аргумента проверяет план по тем же правилам.
@@ -108,15 +110,25 @@ qa run --preset fast
 
 Таймаут воркеров `opencode run` по умолчанию отключён: воркер работает до завершения или ошибки (`exit != 0` / сигнал). Флаг `--task-timeout-ms <ms>` задаёт необязательный лимит на один вызов; `0` или отсутствие флага означают отсутствие ограничения. Поиск списка моделей `opencode models` по-прежнему ограничен 5 секундами.
 
+Проверка и установка `opencode`:
+
+- перед обычным запуском `qa analyze` (кроме `--dry-run`) ищет `opencode` в `PATH` и известных каталогах (`~/.opencode/bin`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`), затем проверяет `opencode --version`; путь и версия выводятся в сводке строкой `OpenCode: found|installed, version ..., path ...`;
+- если `opencode` не найден в не-TTY или при `--no-interactive` без `--install-opencode`, команда завершается с кодом `2` и понятной инструкцией по ручной установке (без зависания и без установки);
+- в TTY (без `--no-interactive`) при отсутствии `opencode` запрашивается подтверждение `[y/N]`; явный флаг `--install-opencode` разрешает автоустановку без вопроса (удобно для CI/скриптов);
+- установка идёт через `brew install anomalyco/tap/opencode-v2`, если `brew` доступен в `PATH`, иначе через официальный скрипт `curl -fsSL https://opencode.ai/v2/install | bash` (при ошибке brew используется скрипт);
+- после установки путь добавляется в `PATH` (и `QA_OPENCODE_BIN`) для воркеров, повторно проверяется `opencode --version`, а в сводке выводится статус `installed`; отказ от установки или ошибка установки дают код `2`;
+- отдельная проверка без анализа: `qa doctor [--install-opencode] [--no-interactive]` — проверяет `opencode`, версию и при необходимости устанавливает его по тем же правилам. `--dry-run` не требует наличия `opencode` и показывает статус `OpenCode: found|missing` в сводке.
+
 Во время анализа в TTY показывается спиннер «Идёт анализ...» с активными задачами и прошедшим временем; в не-TTY выводятся редкие строки прогресса без спама. При ошибке показываются код выхода или сигнал и путь к логу в `qa/.tmp/` (логи сохраняются для разбора).
 
 ### Все команды и флаги
 
 ```text
-qa init [--force]
+qa init [--force] [--opencode-config | --no-opencode-config]
 qa prompt <generate|update|fix> [--copy]
 qa validate [path]
 qa export-schema [--out <dir>]
+qa doctor [--install-opencode] [--no-interactive]
 qa run [plan] [опции]
 qa analyze [опции]
 qa report [--path <file> | --run <runId> | --root <dir>] [--no-open]
@@ -157,13 +169,14 @@ qa --help
 | Флаг | Описание |
 | --- | --- |
 | `--wizard`, `-i` | Интерактивный мастер в TTY (модель, concurrency, max-fix-attempts, режим, keep-tmp) |
-| `--no-interactive` | Явно запретить мастер (CI, пайпы, тесты) |
+| `--no-interactive` | Явно запретить мастер (CI, пайпы, тесты) и вопросы установки `opencode` |
 | `--model <provider/model>` | Модель для `opencode run` (по умолчанию `opencode/deepseek-v4.1-flash-free`) |
 | `--concurrency <n>` | Число параллельных воркеров (по умолчанию 2) |
 | `--max-fix-attempts <n>` | Максимум точечных исправлений по ошибке `qa validate` (по умолчанию 2) |
 | `--task-timeout-ms <ms>` | Необязательный лимит времени одного вызова `opencode run` в миллисекундах; `0` или отсутствие флага — без ограничения (по умолчанию) |
 | `--keep-tmp` | Не удалять `qa/.tmp/` после завершения |
-| `--dry-run` | Показать задачи и пути без вызовов opencode и записи файлов |
+| `--dry-run` | Показать задачи и пути без вызовов opencode и записи файлов (наличие `opencode` не требуется) |
+| `--install-opencode` | Если `opencode` не найден — установить через `brew` или официальный скрипт без вопроса (для CI/скриптов; в TTY без флага команда сама спросит подтверждение) |
 
 Оформление CLI (цвета, бейджи статусов, разделители) включается только при выводе в TTY и автоматически отключается переменной окружения `NO_COLOR=1`.
 
@@ -179,9 +192,12 @@ qa run --modules module-explorer,probe-motion
 qa run --disable-modules probe-motion,reporter-html
 qa run --explore --max-depth 2 --max-actions 25 --max-time-ms 30000 --allow-destructive
 qa run --record-all --update-baselines
+qa doctor
+qa doctor --install-opencode --no-interactive
 qa analyze
 qa analyze --wizard
 qa analyze --no-interactive --dry-run
+qa analyze --install-opencode
 qa analyze --model opencode/deepseek-v4.1-flash-free --concurrency 2 --max-fix-attempts 2
 qa analyze --task-timeout-ms 300000
 ```
@@ -218,7 +234,7 @@ qa analyze --task-timeout-ms 300000
 
 Если какого-то поля нет, оно не переопределяет план. Явные флаги `--url`, `--target`, `--devices`, `--orientation`, `--disable-modules`, `--explore` (и `--preset`) имеют приоритет над конфигом. `--disable-modules` из командной строки заменяет `disabledModules` из конфига, а не дополняет его. Некорректный JSON, неизвестное устройство, ориентация или неизвестный плагин дают понятную ошибку конфигурации и код выхода `2`.
 
-`qa init --force` перезаписывает только `qa/config.json` (и обновляет `qa/schema.json`), но не трогает `qa/test-plan.json` и корневой `test-plan.json`.
+`qa init --force` перезаписывает `qa/config.json` и существующий OpenCode-конфиг (`opencode.json(c)` или `.opencode/opencode.json(c)`) безопасным шаблоном (и обновляет `qa/schema.json`), но не трогает `qa/test-plan.json` и корневой `test-plan.json`. Без `--force` пользовательские настройки OpenCode сохраняются, а в сводке выводится `preserved`. Флаг `--no-opencode-config` (алиас `--skip-opencode-config`) отключает создание шаблона и выводит `skipped`; `--opencode-config` включает создание явно.
 
 ## 5. Матрица и ограничения движков
 
@@ -287,7 +303,7 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 
 Встроенные промты не содержат markdown-символов и включают реальные абсолютные пути к текущей папке проекта и пакету qa-runner (`prompts/GENERATOR.md`, `prompts/FIX_BUGS.md`, `qa/schema.json`, `dist/cli.js`).
 
-1. `qa init` — подготовить `qa/config.json`, `qa/schema.json` и `.gitignore`.
+1. `qa init` — подготовить `qa/config.json`, `qa/schema.json`, `.gitignore` и безопасный `opencode.json` для headless `qa analyze` (или `--no-opencode-config`, чтобы пропустить).
 2. `qa analyze` — основной путь: headless `opencode run` в изолированных задачах собирает `qa/test-plan.json` и проверяет его через `qa validate`. Для ручной генерации в чате с ИИ используйте запасной вариант `qa prompt generate --copy`: ИИ читает `prompts/GENERATOR.md` и `qa/schema.json`, сканирует проект, создаёт `qa/test-plan.json`, перечисляет недостающие `data-testid` и добивается `qa validate qa/test-plan.json` с кодом `0`.
 3. `qa validate qa/test-plan.json` (обычно уже выполнено внутри `qa analyze`) и `qa run --preset fast` — первый прогон.
 4. При падениях: кнопка «Скопировать для ИИ» в `report.html`, либо `qa prompt fix --copy`. Промт содержит путь к `report.json` и краткий список id упавших прогонов; ИИ читает `prompts/FIX_BUGS.md`, только `report.json` и указанные файлы кода, не удаляет тесты, чинит причину и перезапускает только упавший flow.
@@ -304,13 +320,15 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 | `qa: command not found` | Выполните `npm run build && npm link` в папке пакета или запускайте `node /путь/к/qa-runner/dist/cli.js` |
 | `qa run` пишет «план не найден» и выходит с кодом 2 | Выполните `qa init`, затем `qa analyze` (или `qa prompt generate --copy`) и создайте `qa/test-plan.json`; либо разово укажите `qa run --url <url>` |
 | Воркер `qa analyze` долго не завершается | По умолчанию таймаута нет; ограничьте один вызов явно: `qa analyze --task-timeout-ms 300000`, а при ошибке смотрите лог из сообщения в `qa/.tmp/` |
+| `qa analyze` пишет, что `opencode CLI не найден`, и выходит с кодом 2 | Выполните `qa doctor --install-opencode` (или `qa analyze --install-opencode`), либо установите вручную: `brew install anomalyco/tap/opencode-v2` или `curl -fsSL https://opencode.ai/v2/install | bash`; затем перезапустите команду. В TTY можно запустить без флага — команда спросит подтверждение. Если бинарник лежит в нестандартном месте, задайте `QA_OPENCODE_BIN=/путь/к/opencode` |
+| `qa analyze --no-interactive` не устанавливает `opencode` сам | Это ожидаемо: без `--install-opencode` в не-TTY/`--no-interactive` команда не задаёт вопросов и не ставит ПО. Добавьте `--install-opencode` или установите вручную |
 | В терминале `qa run` задаёт вопросы мастера | Это интерактивный режим для голого `qa run` без `qa/config.json`; для скриптов добавьте `--no-interactive` или любые флаги (`--preset fast`) |
 | `Executable doesn't exist ... playwright` | Установите браузеры: `npx playwright install chromium webkit` |
 | Все кейсы `not_configured` | Опишите состояния `empty/edge/loading/error` через `mockRoutes` или `setStorage` в плане |
 | В отчёте много `blockedExternal` и приложение не работает | Добавьте действительно нужный хост в `target.allowHosts` или замокайте запрос через `mockRoutes` |
 | `Matrix full: ... exceed --max-combinations=60` | Поднимите лимит явно: `--max-combinations 200` (или используйте `pairwise`) |
 | WebKit-комбинации со статусом `skipped` | Это ожидаемо для `cpuThrottle: 4` (CDP есть только в Chromium); уберите throttling для WebKit или используйте Chromium |
-| `qa init` не обновил `qa/config.json` | Файл уже существовал; используйте `qa init --force` (план при этом не перезаписывается) |
+| `qa init` не обновил `qa/config.json` или `opencode.json` | Файл уже существовал и сохранён (статус `preserved`); используйте `qa init --force` (план при этом не перезаписывается) |
 | Порт 5173 занят или сервер не стартует | Если по `baseUrl` уже отвечает сервер, он переиспользуется; иначе измените `baseUrl`/`serverCommand` в `qa/config.json` или в плане |
 | `qa validate` показывает ошибки схемы | Читайте сообщения с путём поля; сверяйтесь с `qa/schema.json` и `prompts/GENERATOR.md`, сырые CSS-селекторы запрещены |
 | `qa report` не находит отчёт | Сначала выполните `qa run`; проверьте `--run`, `--path` или `--root`; старые отчёты в `.runs/` поддерживаются как fallback |

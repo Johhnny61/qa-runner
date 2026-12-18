@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { TestPlanSchema } from "./contracts/schema.js";
 import { RunnerConfigError } from "./engine/runner.js";
 import { createUi, truncateAnsi, type Ui } from "./ui.js";
@@ -11,6 +14,10 @@ export const ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS = 2;
 /** 0 disables the per-worker time limit: opencode runs until it exits or fails. */
 export const ANALYZE_DEFAULT_TIMEOUT_MS = 0;
 export const ANALYZE_MODELS_TIMEOUT_MS = 5_000;
+export const OPENCODE_VERSION_TIMEOUT_MS = 5_000;
+export const OPENCODE_INSTALL_TIMEOUT_MS = 10 * 60_000;
+export const OPENCODE_INSTALL_SCRIPT_URL = "https://opencode.ai/v2/install";
+export const OPENCODE_BREW_FORMULA = "anomalyco/tap/opencode-v2";
 const PROGRESS_HEARTBEAT_MS = 15_000;
 
 const TMP_REL = "qa/.tmp";
@@ -48,7 +55,28 @@ export interface AnalyzeOptions {
   cwd?: string;
   timeoutMs?: number;
   opencodeBin?: string;
+  installOpencode?: boolean;
+  noInteractive?: boolean;
   onProgress?: (message: string) => void;
+  onStatus?: (message: string) => void;
+}
+
+export type OpencodeAvailabilityStatus = "found" | "installed" | "missing";
+
+export interface OpencodeAvailability {
+  readonly status: OpencodeAvailabilityStatus;
+  readonly path?: string;
+  readonly version?: string;
+  readonly installed: boolean;
+}
+
+export interface EnsureOpencodeOptions {
+  opencodeBin?: string;
+  cwd?: string;
+  installOpencode?: boolean;
+  noInteractive?: boolean;
+  interactive?: boolean;
+  onStatus?: (message: string) => void;
 }
 
 export interface ParsedAnalyzeArgs {
@@ -178,6 +206,10 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
       options.dryRun = true;
       continue;
     }
+    if (arg === "--install-opencode") {
+      options.installOpencode = true;
+      continue;
+    }
     const equals = arg.indexOf("=");
     const flag = arg.startsWith("--") && equals >= 0 ? arg.slice(0, equals) : arg;
     const inlineValue = arg.startsWith("--") && equals >= 0 ? arg.slice(equals + 1) : undefined;
@@ -247,11 +279,418 @@ function formatExitStatus(code: number | null, signal: NodeJS.Signals | null): s
   return parts.length > 0 ? parts.join(", ") : "exit null";
 }
 
+function envPathValue(): string {
+  return process.env.PATH ?? process.env.Path ?? "";
+}
+
+function expandHomePath(raw: string): string {
+  if (raw === "~") return homedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return resolve(homedir(), raw.slice(2));
+  return raw;
+}
+
+function uniqueDirs(dirs: readonly string[]): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of dirs) {
+    if (!raw) continue;
+    const dir = resolve(expandHomePath(raw));
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    result.push(dir);
+  }
+  return result;
+}
+
+function knownOpencodeDirs(): string[] {
+  const home = homedir();
+  const dirs: string[] = [];
+  const installDir = process.env.OPENCODE_INSTALL_DIR?.trim();
+  if (installDir) dirs.push(installDir);
+  dirs.push(
+    resolve(home, ".opencode", "bin"),
+    resolve(home, ".local", "bin"),
+    resolve(home, "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+  );
+  return uniqueDirs(dirs);
+}
+
+function executableNames(name: string): string[] {
+  if (process.platform !== "win32") return [name];
+  const names = new Set<string>([name]);
+  const exts = (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+    .split(";")
+    .map((ext) => ext.trim())
+    .filter(Boolean);
+  for (const ext of exts) names.add(`${name}${ext.startsWith(".") ? ext : `.${ext}`}`);
+  names.add(`${name}.exe`);
+  names.add(`${name}.cmd`);
+  names.add(`${name}.bat`);
+  return [...names];
+}
+
+function isExecutableFile(file: string): boolean {
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile()) return false;
+    if (process.platform !== "win32") accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findInDirs(name: string, dirs: readonly string[]): string | undefined {
+  for (const dir of uniqueDirs(dirs)) {
+    for (const candidate of executableNames(name)) {
+      const file = resolve(dir, candidate);
+      if (isExecutableFile(file)) return file;
+    }
+  }
+  return undefined;
+}
+
+function findExecutable(nameOrPath: string, extraDirs: readonly string[] = []): string | undefined {
+  const value = expandHomePath(nameOrPath.trim());
+  if (!value) return undefined;
+  if (isAbsolute(value) || value.includes("/") || value.includes("\\")) {
+    const file = resolve(value);
+    return isExecutableFile(file) ? file : undefined;
+  }
+  const pathDirs = envPathValue().split(delimiter);
+  return findInDirs(value, [...pathDirs, ...extraDirs]);
+}
+
+export function findOpencodeExecutable(options: { opencodeBin?: string } = {}): string | undefined {
+  const configured = options.opencodeBin?.trim() || process.env.QA_OPENCODE_BIN?.trim();
+  if (configured) return findExecutable(configured, knownOpencodeDirs());
+  return findExecutable("opencode", knownOpencodeDirs());
+}
+
+/** Makes a discovered/installed binary visible to workers and child processes via PATH. */
+export function addExecutableDirToPath(commandPath: string): void {
+  const absolute = resolve(expandHomePath(commandPath));
+  const dir = dirname(absolute);
+  const parts = envPathValue().split(delimiter).filter((part) => part.length > 0);
+  const normalized = new Set(parts.map((part) => resolve(expandHomePath(part))));
+  if (!normalized.has(dir)) {
+    process.env.PATH = [dir, ...parts].join(delimiter);
+  }
+  if (!process.env.QA_OPENCODE_BIN?.trim()) {
+    process.env.QA_OPENCODE_BIN = absolute;
+  }
+}
+
 function resolveOpencodeCommand(options: AnalyzeOptions): string {
-  if (options.opencodeBin && options.opencodeBin.trim()) return options.opencodeBin.trim();
+  if (options.opencodeBin && options.opencodeBin.trim()) {
+    return findExecutable(options.opencodeBin.trim(), knownOpencodeDirs()) ?? options.opencodeBin.trim();
+  }
   const fromEnv = process.env.QA_OPENCODE_BIN;
-  if (fromEnv && fromEnv.trim()) return fromEnv.trim();
-  return process.platform === "win32" ? "opencode.cmd" : "opencode";
+  if (fromEnv && fromEnv.trim()) {
+    return findExecutable(fromEnv.trim(), knownOpencodeDirs()) ?? fromEnv.trim();
+  }
+  return (
+    findExecutable("opencode", knownOpencodeDirs()) ??
+    (process.platform === "win32" ? "opencode.cmd" : "opencode")
+  );
+}
+
+interface SimpleRunResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  spawnError: string | null;
+  timedOut: boolean;
+}
+
+function runSimpleProcess(
+  command: string,
+  args: readonly string[],
+  options: { cwd?: string; timeoutMs?: number } = {},
+): Promise<SimpleRunResult> {
+  return new Promise((resolvePromise) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    let spawnError: string | null = null;
+    let child: ReturnType<typeof spawn> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+        // Streams may already be closed.
+      }
+      resolvePromise({ code, signal, stdout, stderr, spawnError, timedOut });
+    };
+
+    try {
+      child = spawn(command, [...args], {
+        cwd: options.cwd ?? process.cwd(),
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env },
+        detached: process.platform !== "win32",
+      });
+    } catch (error) {
+      resolvePromise({
+        code: null,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        spawnError: errorMessage(error),
+        timedOut: false,
+      });
+      return;
+    }
+
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout = appendCapped(stdout, chunk);
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr = appendCapped(stderr, chunk);
+    });
+    child.once("error", (error: Error) => {
+      spawnError = errorMessage(error);
+      finish(null, null);
+    });
+    child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      finish(code, signal);
+    });
+
+    if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        if (child?.pid !== undefined) {
+          try {
+            if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+            else child.kill("SIGKILL");
+          } catch {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Process may already be gone.
+            }
+          }
+        } else {
+          finish(null, "SIGKILL");
+        }
+      }, Math.max(1, options.timeoutMs));
+    }
+  });
+}
+
+export async function getOpencodeVersion(
+  command: string,
+  options: { cwd?: string; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; version?: string; output: string; error?: string }> {
+  const result = await runSimpleProcess(command, ["--version"], {
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    timeoutMs: options.timeoutMs ?? OPENCODE_VERSION_TIMEOUT_MS,
+  });
+  if (result.spawnError !== null) {
+    return { ok: false, output: result.stdout, error: result.spawnError };
+  }
+  if (result.timedOut) {
+    return {
+      ok: false,
+      output: result.stdout,
+      error: `timeout ${options.timeoutMs ?? OPENCODE_VERSION_TIMEOUT_MS}ms`,
+    };
+  }
+  if (result.code !== 0 || result.signal !== null) {
+    return {
+      ok: false,
+      output: result.stdout,
+      error: formatExitStatus(result.code, result.signal),
+    };
+  }
+  const output = [result.stdout, result.stderr].map((part) => part.trim()).filter(Boolean).join("\n");
+  const version = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean)
+    ?.slice(0, 200);
+  return {
+    ok: true,
+    output,
+    ...(version !== undefined && version.length > 0 ? { version } : {}),
+  };
+}
+
+export async function inspectOpencode(
+  options: { opencodeBin?: string; cwd?: string } = {},
+): Promise<OpencodeAvailability> {
+  const path = findOpencodeExecutable(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {});
+  if (!path) return { status: "missing", installed: false };
+  const versionResult = await getOpencodeVersion(
+    path,
+    options.cwd !== undefined ? { cwd: options.cwd } : {},
+  );
+  return {
+    status: "found",
+    installed: false,
+    path,
+    ...(versionResult.ok && versionResult.version !== undefined ? { version: versionResult.version } : {}),
+  };
+}
+
+function opencodeInstallCommands(): string {
+  return [
+    `  brew install ${OPENCODE_BREW_FORMULA}`,
+    `  curl -fsSL ${OPENCODE_INSTALL_SCRIPT_URL} | bash`,
+  ].join("\n  или\n");
+}
+
+function opencodeInstallHint(): string {
+  return [
+    "Установите opencode CLI вручную:",
+    `  ${opencodeInstallCommands()}`,
+    "Затем перезапустите команду или задайте QA_OPENCODE_BIN=/путь/к/opencode.",
+  ].join("\n");
+}
+
+function missingOpencodeMessage(): string {
+  return [
+    "opencode CLI не найден в PATH и известных каталогах (~/.opencode/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin).",
+    opencodeInstallHint(),
+    "Автоустановка: запустите qa analyze (или qa doctor) в TTY или явно добавьте флаг --install-opencode.",
+  ].join("\n");
+}
+
+async function confirmOpencodeInstall(): Promise<boolean> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await rl.question(
+      "opencode не найден. Установить его сейчас (brew или официальный скрипт)? [y/N] ",
+    );
+    return /^(?:y|yes|д|да)$/i.test(answer.trim());
+  } catch {
+    return false;
+  } finally {
+    rl.close();
+  }
+}
+
+async function installOpencode(onStatus: (message: string) => void): Promise<{
+  ok: boolean;
+  method: "brew" | "script";
+  error?: string;
+}> {
+  const brew = findExecutable("brew");
+  if (brew) {
+    onStatus(`opencode не найден. Устанавливаю через Homebrew: brew install ${OPENCODE_BREW_FORMULA}`);
+    const result = await runSimpleProcess(brew, ["install", OPENCODE_BREW_FORMULA], {
+      timeoutMs: OPENCODE_INSTALL_TIMEOUT_MS,
+    });
+    const brewOk =
+      result.spawnError === null && !result.timedOut && result.code === 0 && result.signal === null;
+    if (brewOk) return { ok: true, method: "brew" };
+    const reason = result.spawnError ??
+      (result.timedOut ? `timeout ${OPENCODE_INSTALL_TIMEOUT_MS}ms` : formatExitStatus(result.code, result.signal));
+    onStatus(`Homebrew установка не удалась (${reason}); пробую официальный скрипт установки.`);
+  }
+
+  onStatus(`Устанавливаю opencode официальным скриптом: curl -fsSL ${OPENCODE_INSTALL_SCRIPT_URL} | bash`);
+  const bash = findExecutable("bash", ["/bin", "/usr/bin"]);
+  if (!bash) {
+    return { ok: false, method: "script", error: "bash не найден в PATH" };
+  }
+  const result = await runSimpleProcess(
+    bash,
+    ["-c", `curl -fsSL ${OPENCODE_INSTALL_SCRIPT_URL} | bash`],
+    { timeoutMs: OPENCODE_INSTALL_TIMEOUT_MS },
+  );
+  if (result.spawnError !== null) return { ok: false, method: "script", error: result.spawnError };
+  if (result.timedOut) {
+    return { ok: false, method: "script", error: `timeout ${OPENCODE_INSTALL_TIMEOUT_MS}ms` };
+  }
+  if (result.code !== 0 || result.signal !== null) {
+    const details = tailText(result.stderr) || tailText(result.stdout);
+    return {
+      ok: false,
+      method: "script",
+      error: `${formatExitStatus(result.code, result.signal)}${details ? `: ${details}` : ""}`,
+    };
+  }
+  return { ok: true, method: "script" };
+}
+
+/** Finds opencode, or optionally installs it after confirmation/--install-opencode. */
+export async function ensureOpencodeAvailable(
+  options: EnsureOpencodeOptions = {},
+): Promise<OpencodeAvailability> {
+  const onStatus = options.onStatus ?? (() => {});
+  const cwd = options.cwd ?? process.cwd();
+  const findOptions = options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {};
+  const existing = findOpencodeExecutable(findOptions);
+  if (existing) {
+    addExecutableDirToPath(existing);
+    const versionResult = await getOpencodeVersion(existing, { cwd });
+    return {
+      status: "found",
+      installed: false,
+      path: existing,
+      ...(versionResult.ok && versionResult.version !== undefined ? { version: versionResult.version } : {}),
+    };
+  }
+
+  const installFlag = options.installOpencode === true;
+  const interactive = options.interactive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const canPrompt = interactive && options.noInteractive !== true;
+  if (!installFlag) {
+    if (!canPrompt) {
+      throw new RunnerConfigError(missingOpencodeMessage());
+    }
+    const confirmed = await confirmOpencodeInstall();
+    if (!confirmed) {
+      throw new RunnerConfigError(`Установка opencode отменена. ${opencodeInstallHint()}`);
+    }
+  } else if (canPrompt) {
+    onStatus("opencode не найден; установка запущена по флагу --install-opencode.");
+  }
+
+  const installed = await installOpencode(onStatus);
+  if (!installed.ok) {
+    throw new RunnerConfigError(
+      `Не удалось установить opencode (${installed.method === "brew" ? "Homebrew" : "официальный скрипт"}): ${installed.error ?? "unknown error"}.\n${opencodeInstallHint()}`,
+    );
+  }
+
+  const installedPath = findOpencodeExecutable(findOptions);
+  if (!installedPath) {
+    throw new RunnerConfigError(
+      `opencode установлен, но не найден в PATH и известных каталогах. Добавьте каталог установки в PATH или задайте QA_OPENCODE_BIN.\n${opencodeInstallHint()}`,
+    );
+  }
+  addExecutableDirToPath(installedPath);
+  const versionResult = await getOpencodeVersion(installedPath, { cwd });
+  if (!versionResult.ok) {
+    throw new RunnerConfigError(
+      `opencode установлен (${installedPath}), но проверка "opencode --version" не удалась: ${versionResult.error ?? "unknown error"}.`,
+    );
+  }
+  onStatus(
+    `opencode установлен: ${installedPath}${versionResult.version !== undefined ? ` (${versionResult.version})` : ""}`,
+  );
+  return {
+    status: "installed",
+    installed: true,
+    path: installedPath,
+    ...(versionResult.version !== undefined ? { version: versionResult.version } : {}),
+  };
 }
 
 function orderModelsWithDefault(models: readonly string[]): string[] {
@@ -1652,8 +2091,15 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
   const schema = schemaParsed;
   const allowedActions = extractAllowedActions(schema);
   const tasks = buildTaskDefinitions(cwd, allowedActions);
+  const opencode = await ensureOpencodeAvailable({
+    cwd,
+    ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
+    installOpencode: options.installOpencode === true,
+    noInteractive: options.noInteractive === true,
+    ...(options.onStatus !== undefined ? { onStatus: options.onStatus } : {}),
+  });
   const base: InvocationBase = {
-    command: resolveOpencodeCommand(options),
+    command: opencode.path ?? resolveOpencodeCommand(options),
     model,
     cwd,
     timeoutMs,

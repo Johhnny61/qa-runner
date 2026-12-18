@@ -18,6 +18,62 @@ export const QA_SCHEMA_PATH = "qa/schema.json";
 export const QA_TEST_PLAN_PATH = "qa/test-plan.json";
 export const LEGACY_TEST_PLAN_PATH = "test-plan.json";
 export const GITIGNORE_RUNS_ENTRY = "qa/.runs/";
+export const OPENCODE_CONFIG_PATH = "opencode.json";
+export const OPENCODE_CONFIG_CANDIDATES = [
+  "opencode.json",
+  "opencode.jsonc",
+  ".opencode/opencode.json",
+  ".opencode/opencode.jsonc",
+] as const;
+
+export type OpencodeConfigStatus = "created" | "preserved" | "skipped";
+
+/**
+ * Safe headless defaults for `qa analyze`: allow project work, but block or ask
+ * before reading secrets such as *.env files. Rules use OpenCode V2 format;
+ * later rules win, so the *.env.example allow rules intentionally follow the
+ * broader secret denies.
+ */
+export const OPENCODE_SAFE_PERMISSIONS = [
+  { action: "*", resource: "*", effect: "allow" },
+  { action: "external_directory", resource: "*", effect: "ask" },
+  { action: "read", resource: "*.env", effect: "deny" },
+  { action: "read", resource: "*.env.*", effect: "deny" },
+  { action: "read", resource: "*/.env", effect: "deny" },
+  { action: "read", resource: "*/.env.*", effect: "deny" },
+  { action: "read", resource: "*.env.example", effect: "allow" },
+  { action: "read", resource: "*/.env.example", effect: "allow" },
+  { action: "read", resource: "*secret*", effect: "ask" },
+  { action: "read", resource: "*credentials*", effect: "ask" },
+  { action: "read", resource: "secrets/*", effect: "deny" },
+  { action: "read", resource: "*secrets/*", effect: "ask" },
+  { action: "read", resource: "*.pem", effect: "deny" },
+  { action: "read", resource: "*.key", effect: "deny" },
+  { action: "read", resource: "*id_rsa*", effect: "deny" },
+  { action: "read", resource: "*.ssh/*", effect: "deny" },
+  { action: "read", resource: "*.aws/*", effect: "deny" },
+  { action: "read", resource: "*.npmrc", effect: "deny" },
+  { action: "edit", resource: "*.env", effect: "deny" },
+  { action: "edit", resource: "*.env.*", effect: "deny" },
+  { action: "edit", resource: "*.pem", effect: "deny" },
+  { action: "edit", resource: "*.key", effect: "deny" },
+  { action: "shell", resource: "*", effect: "allow" },
+  { action: "shell", resource: "*cat *.env*", effect: "deny" },
+  { action: "shell", resource: "*printenv*", effect: "deny" },
+  { action: "shell", resource: "*rm -rf *", effect: "deny" },
+  { action: "shell", resource: "*git push*", effect: "ask" },
+  { action: "webfetch", resource: "*", effect: "deny" },
+  { action: "websearch", resource: "*", effect: "ask" },
+] as const;
+
+export const OPENCODE_CONFIG_TEMPLATE = {
+  $schema: "https://opencode.ai/config.json",
+  permissions: OPENCODE_SAFE_PERMISSIONS,
+} as const;
+
+export function renderOpencodeConfigTemplate(): string {
+  return `${JSON.stringify(OPENCODE_CONFIG_TEMPLATE, null, 2)}\n`;
+}
 
 export const RUN_PRESETS = {
   fast: {
@@ -68,6 +124,16 @@ export interface InitProjectResult {
   readonly schemaPath: string;
   readonly gitignoreAdded: boolean;
   readonly existingPlans: readonly string[];
+  readonly opencodeConfigPath: string;
+  readonly opencodeConfigStatus: OpencodeConfigStatus;
+  readonly opencodeConfigWritten: boolean;
+  readonly opencodeConfigExisted: boolean;
+}
+
+export interface InitProjectOptions {
+  force?: boolean;
+  /** Create the safe OpenCode template when missing (default true). */
+  opencodeConfig?: boolean;
 }
 
 function errorMessage(error: unknown): string {
@@ -412,8 +478,16 @@ async function ensureGitignoreEntry(cwd: string, entry: string): Promise<boolean
   return true;
 }
 
-/** Initializes qa/ for the current project: schema, config defaults and .gitignore entry. */
-export async function initProject(cwd: string, options: { force?: boolean } = {}): Promise<InitProjectResult> {
+function findExistingOpencodeConfig(dir: string): string | undefined {
+  for (const rel of OPENCODE_CONFIG_CANDIDATES) {
+    const file = resolve(dir, rel);
+    if (existsSync(file)) return file;
+  }
+  return undefined;
+}
+
+/** Initializes qa/ for the current project: schema, config defaults, .gitignore entry and optional OpenCode config. */
+export async function initProject(cwd: string, options: InitProjectOptions = {}): Promise<InitProjectResult> {
   const dir = resolve(cwd);
   const detection = await detectProject(dir);
   await mkdir(resolve(dir, QA_DIR), { recursive: true });
@@ -428,6 +502,21 @@ export async function initProject(cwd: string, options: { force?: boolean } = {}
     configWritten = true;
   }
 
+  const existingOpencodeConfig = findExistingOpencodeConfig(dir);
+  const opencodeConfigExisted = existingOpencodeConfig !== undefined;
+  const opencodeConfigPath = existingOpencodeConfig ?? resolve(dir, OPENCODE_CONFIG_PATH);
+  let opencodeConfigStatus: OpencodeConfigStatus = "skipped";
+  let opencodeConfigWritten = false;
+  if (options.opencodeConfig !== false) {
+    if (opencodeConfigExisted && options.force !== true) {
+      opencodeConfigStatus = "preserved";
+    } else {
+      await writeFile(opencodeConfigPath, renderOpencodeConfigTemplate(), "utf8");
+      opencodeConfigWritten = true;
+      opencodeConfigStatus = "created";
+    }
+  }
+
   const gitignoreAdded = await ensureGitignoreEntry(dir, GITIGNORE_RUNS_ENTRY);
   const existingPlans = [QA_TEST_PLAN_PATH, LEGACY_TEST_PLAN_PATH].filter((rel) => existsSync(resolve(dir, rel)));
   return {
@@ -438,5 +527,9 @@ export async function initProject(cwd: string, options: { force?: boolean } = {}
     schemaPath,
     gitignoreAdded,
     existingPlans,
+    opencodeConfigPath,
+    opencodeConfigStatus,
+    opencodeConfigWritten,
+    opencodeConfigExisted,
   };
 }
