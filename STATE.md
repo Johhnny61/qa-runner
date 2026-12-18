@@ -1,8 +1,47 @@
-# qa-runner — STATE (Часть 5.5 из 6)
+# qa-runner — STATE (Часть 6 из 6 — финальная проверка)
 
-## Статус
+## Статус (Часть 6 — готова)
+- Часть 5.5 готова (см. раздел ниже). Часть 6 (финальная живая проверка на реальных Playwright-браузерах) готова: сборка и все тесты exit 0, демо-приложение и валидный план созданы, реальные прогоны выполнены, найденный баг с видео исправлен минимальным патчем и перепроверен.
+- Итог: qa-runner 0.1.0 готов; новых npm-зависимостей нет; `fixtures/demo-app/`, `tests/`, `qa/schema.json`, `qa/baselines/` сохранены.
+
+## Часть 6 — финальная проверка
+### Новые файлы
+- `fixtures/demo-app/public/index.html`, `about.html`, `styles.css`, `app.js`: 2 страницы (задачи `/`, «О приложении» `/about.html`), вкладки «Задачи»/«Настройки», модалка и шторка (закрытие по Escape и кнопке), плавная анимация `odometer-value` (CSS transform transition 800ms) и намеренно телепортирующая `teleport-number` (transition: none), кнопка «Удалить» (destructive), режим `?mode=fail` (JS-ошибка + горизонтальный скролл через `fail-wide` 1800px + запрос `/api/fail`), color-scheme light/dark, `prefers-reduced-motion`, состояния данных default/empty/edge/loading(2s)/error(HTTP 500).
+- `fixtures/demo-app/server.mjs`: локальный Node HTTP-сервер (порт 4173/аргумент/`PORT`), статика из `public/`, `GET /api/items` 200, `GET /api/fail` 500.
+- `fixtures/demo-app/qa/test-plan.json`: валидный план (27 шагов, 1 flow `fail-mode`), target `vite-pwa` с `serverCommand: "node fixtures/demo-app/server.mjs"` (запускать из корня репозитория), mockRoutes для всех 5 data states, `--devices all` (5 базовых классов), colorScheme light/dark.
+
+### Исправленный баг (минимальный патч)
+- `src/drivers/playwrightDriver.ts`, `finalize()`: `browser.close()` вызывался до `video.saveAs()`/`delete()`, из-за чего у всех failed-кейсов видео не сохранялось (`Could not save failure video: video.saveAs: Target page, context or browser has been closed`). Патч: сохранять/удалять видео после `context.close()` и до `browser.close()`; `browser.close()` перенесён в `finally`. После `npm run build` — 0 ошибок сохранения видео, все failed-кейсы имеют непустой `.webm`.
+
+### Команды и реальные коды возврата
+- `npm run build` — exit 0.
+- `npx tsx --test tests/usability.test.ts tests/reporters.test.ts tests/modules.test.ts` — exit 0 (3 файла, 3 pass).
+- `qa validate fixtures/demo-app/qa/test-plan.json` — exit 0 (`steps: 27, flows: 1`).
+- `qa validate fixtures/invalid-plan.json` — exit 2 (10 issues, как ожидается).
+- `qa --help` — exit 0; `qa prompt generate` — exit 0; `qa prompt fix` — exit 0 (нашёл 1 упавший прогон).
+- `qa report --no-open` — exit 0, печатает `Report: qa/.runs/latest/report.html`.
+- `qa init` во временной подпапке — exit 0: созданы `qa/schema.json` (109279 байт, валидный JSON), `qa/config.json` (web-url, devices ["all"], portrait, пустые baseUrl/serverCommand, disabledModules []), `.gitignore` (`qa/.runs/`); удалена только сама временная подпапка.
+- Проверка браузеров: Chromium 160.0.8195.19 и WebKit 27.2 запускаются; `GET /api/items` → 200, `GET /api/fail` → 500.
+- Основной прогон: `qa run --plan fixtures/demo-app/qa/test-plan.json --devices all --explore --matrix pairwise --max-combinations 60 --max-actions 8 --max-depth 2 --max-time-ms 20000` — exit 1 (ожидаемо: в плане есть намеренно падающие кейсы). 25 pairwise-комбинаций × 2 flow = 50 кейсов: 15 passed, 35 failed; все 5 классов устройств (android-phone, ios-phone, desktop, ipad, android-tablet): по 3 passed / 7 failed. Explorer: 5 экранов, 30 элементов, 8 переходов, 3 skipped (destructive «Удалить» пропущена).
+- Обычный сайт: `node fixtures/demo-app/server.mjs 4180` + `qa run --target web-url --url http://127.0.0.1:4180/ --devices desktop,ios-phone --explore --disable-modules probe-visual --max-actions 8 --max-depth 2 --max-time-ms 15000` — exit 0: 1/1 passed (matrix smoke = 1 комбинация, первый device), explorer 5/30/8/3, target `web-url`, probe-visual disabled.
+- `qa run --plan fixtures/demo-app/qa/test-plan.json --preset fast` — exit 1 (ожидаемо: main passed, намеренный fail-mode failed; 1 passed / 1 failed, matrix smoke, ios-phone).
+
+### Финальная проверка на диске (`qa/.runs/latest/`, после основного прогона)
+- `report.json`: валидный JSON, 384291 байт; абсолютных путей `/Users/` нет; `usage` = {combinationsRun: 50, actionsExecuted: 483, videoBytes: 2048808, screenshotsCount: 65}; `engineLimitations` = 4 записи; `explorerMap.enabled = true` (5 screens, 8 transitions, 3 skipped, включая destructive «Удалить»).
+- `report.html`: 495772 байта; абсолютных путей `/Users/` нет; есть матрица комбинаций (pairwise) с фильтрами, 35 тегов `<video controls>` (все src ведут на существующие `.webm`, 0 битых), карта автообхода с таблицей «Кнопка / элемент», 15 SVG-графиков `frameDeltas`, блок «Ограничения движков», сворачиваемый блок «Как читать отчет», 35 кнопок «Скопировать для ИИ».
+- Артефакты: 35 failed-кейсов — у каждого непустые `<label>.webm` в корне прогона (от 1389 до 129277 байт, EBML-заголовок `1a45dfa3`), `failure.png` (минимум 26142 байта), `trace.zip` (минимум 56457 байт); 15 passed-кейсов — ни одного `.webm` (временные видео удалены), всего `.webm` в прогоне = 35 (ровно failed). Временных папок `qa-runner-video-*` и слушающих процессов демо-сервера не осталось.
+
+### Ограничения и заметки
+- WebKit/Chromium в Playwright — эмуляция, не реальный iOS Safari/Android-устройство (ограничения перечислены в отчёте).
+- Matrix `smoke` по дизайну берёт одну комбинацию (первый device); для покрытия всех классов нужен `--matrix pairwise` или `full`.
+- В основном прогоне падения намеренные: `fail-mode` падает во всех комбинациях (HTTP 500 / JS-ошибка / overflow / телепортация), main падает на состояниях `empty` (нет data-panel) и `error` (нет data-panel), проходит на `default`, `edge`, `loading`.
+- `serverCommand` в плане демо-приложения указан относительно корня репозитория (`node fixtures/demo-app/server.mjs`).
+
+## История Части 5.5
+
+## Статус (Часть 5.5)
 - Часть 5 готова: report.json/report.html, cloud-заглушка, `qa report`, prompts/GENERATOR.md, README.md; сборка и тесты exit 0.
-- Часть 5.5 (удобство использования) готова: `qa init`, `qa prompt generate|update|fix [--copy]`, пресеты `fast|full`, `qa/config.json`, prompts/FIX_BUGS.md, кнопка «Скопировать для ИИ» и блок «Как читать отчет» в HTML, подробный docs/USER_GUIDE.md, дружелюбный CLI. Сборка и тесты exit 0. Следующая: Часть 6.
+- Часть 5.5 (удобство использования) готова: `qa init`, `qa prompt generate|update|fix [--copy]`, пресеты `fast|full`, `qa/config.json`, prompts/FIX_BUGS.md, кнопка «Скопировать для ИИ» и блок «Как читать отчет» в HTML, подробный docs/USER_GUIDE.md, дружелюбный CLI. Сборка и тесты exit 0. Далее выполнена Часть 6 (см. раздел выше).
 
 ## Часть 5.5 — удобство использования
 - `src/projectConfig.ts`: `detectProject` (Vite/PWA по package.json и vite.config.*, иначе web-url с подсказкой), `defaultProjectConfig`, `loadProjectConfig` (валидация qa/config.json: schemaVersion, targetType, devices, orientation, http(s) baseUrl, serverCommand, disabledModules), `resolveRunOverrides` (приоритет: явные CLI-флаги > `--preset` > `qa/config.json` > план), `RUN_PRESETS` (`fast`: ios-phone,android-phone + portrait + smoke + без explore; `full`: all + both + pairwise + explore), `initProject` (qa/schema.json через writeJsonSchema, qa/config.json с дефолтами, безопасное добавление `qa/.runs/` в `.gitignore`, не трогает test-plan.json и существующий config без `--force`), `findDefaultPlanPath` (qa/test-plan.json, затем legacy test-plan.json).

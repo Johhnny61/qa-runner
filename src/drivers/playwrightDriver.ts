@@ -449,7 +449,8 @@ export class PlaywrightDriver extends DeviceDriver {
       this.traceStarted = false;
     }
 
-    // Strict Playwright order: capture the video handle, close context, then save/delete.
+    // Strict Playwright order: capture the video handle, close context, save/delete video,
+    // then close the browser (video.saveAs/delete fail once the browser is closed).
     const video = page?.video() ?? null;
     if (context) {
       try {
@@ -458,13 +459,6 @@ export class PlaywrightDriver extends DeviceDriver {
         failed = true;
         if (!this.failure) this.failure = { error };
         this.failure.closeError = error;
-      }
-    }
-    if (browser) {
-      try {
-        await browser.close();
-      } catch {
-        // Process may already be gone.
       }
     }
 
@@ -479,6 +473,13 @@ export class PlaywrightDriver extends DeviceDriver {
     } catch (error) {
       console.error(`Failed to finalize artifacts for ${this.label}: ${errorMessage(error)}`);
     } finally {
+      if (browser) {
+        try {
+          await browser.close();
+        } catch {
+          // Process may already be gone.
+        }
+      }
       if (this.videoTempDir) {
         await rm(this.videoTempDir, { recursive: true, force: true }).catch(() => {});
         this.videoTempDir = undefined;

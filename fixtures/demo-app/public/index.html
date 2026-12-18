@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Демо-задачи — qa-runner demo-app</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" data-testid="app-shell">
+    <header class="app-header">
+      <h1 data-testid="page-title">Демо-задачи</h1>
+      <div role="tablist" aria-label="Разделы" class="tabs">
+        <button type="button" role="tab" id="tab-tasks" data-testid="tab-tasks" aria-selected="true" aria-controls="panel-tasks" class="tab">Задачи</button>
+        <button type="button" role="tab" id="tab-settings" data-testid="tab-settings" aria-selected="false" aria-controls="panel-settings" class="tab">Настройки</button>
+      </div>
+    </header>
+
+    <main class="app-main">
+      <section id="panel-tasks" data-testid="tasks-panel" role="tabpanel" aria-labelledby="tab-tasks">
+        <div data-testid="fail-banner" id="fail-banner" class="fail-banner" hidden>
+          <strong>Режим ошибки fail</strong>: JS-ошибка, горизонтальный скролл и HTTP 500 от /api/fail.
+        </div>
+
+        <div class="motion-row">
+          <div class="odometer" data-testid="odometer" aria-live="polite">
+            <span class="odometer-value" data-testid="odometer-value">1</span>
+          </div>
+          <button type="button" class="btn" data-testid="animate-button">Запустить анимацию</button>
+          <span class="teleport-value" data-testid="teleport-number">0</span>
+          <button type="button" class="btn" data-testid="teleport-button">Телепорт</button>
+        </div>
+
+        <div data-testid="loading-indicator" id="loading-indicator" class="state-box" aria-busy="true" data-loading="true">
+          Загрузка данных…
+        </div>
+        <div data-testid="error-state" id="error-state" class="state-box error-box" hidden>Ошибка загрузки данных (HTTP 500)</div>
+        <div data-testid="empty-state" id="empty-state" class="state-box" hidden>Задач пока нет</div>
+        <div data-testid="data-panel" id="data-panel" class="data-panel" hidden>
+          <p class="small" data-testid="data-summary" id="data-summary"></p>
+          <ul class="item-list" id="item-list"></ul>
+        </div>
+        <div data-testid="fail-wide" id="fail-wide" class="fail-wide" hidden>Широкая панель ошибки для проверки горизонтального переполнения</div>
+
+        <div class="actions">
+          <button type="button" class="btn" data-testid="open-modal">Открыть модалку</button>
+          <button type="button" class="btn" data-testid="open-drawer">Открыть шторку</button>
+          <button type="button" class="btn btn-danger" data-testid="delete-button">Удалить</button>
+        </div>
+      </section>
+
+      <section id="panel-settings" data-testid="settings-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+        <h2>Настройки</h2>
+        <p>Тема оформления следует системной color-scheme (light/dark), анимации уважают prefers-reduced-motion.</p>
+        <label class="field">
+          <span>Имя профиля</span>
+          <input type="text" data-testid="profile-name" value="Студент" aria-label="Имя профиля">
+        </label>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <a href="/about.html" class="nav-link" data-testid="about-link">О демо-приложении</a>
+    </footer>
+  </div>
+
+  <div class="modal" data-testid="modal" id="modal" role="dialog" aria-modal="true" aria-label="Детали задачи" hidden>
+    <div class="overlay-card">
+      <h2 data-testid="modal-title">Детали задачи</h2>
+      <p>Модалка закрывается по Escape и по кнопке.</p>
+      <button type="button" class="btn close" data-testid="close-modal" aria-label="Закрыть">Закрыть</button>
+    </div>
+  </div>
+
+  <aside class="drawer" data-testid="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="Шторка фильтров" hidden>
+    <h2>Фильтры</h2>
+    <p>Шторка закрывается по Escape и по кнопке.</p>
+    <button type="button" class="btn close" data-testid="close-drawer" aria-label="Закрыть шторку">Закрыть</button>
+  </aside>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,160 @@
+{
+  "schemaVersion": 1,
+  "target": {
+    "type": "vite-pwa",
+    "baseUrl": "http://127.0.0.1:4173",
+    "serverCommand": "node fixtures/demo-app/server.mjs",
+    "rootSelector": "#app",
+    "allowHosts": ["127.0.0.1", "localhost"],
+    "blockExternal": true,
+    "mockRoutes": [
+      {
+        "url": "**/api/items",
+        "method": "GET",
+        "status": 200,
+        "headers": { "content-type": "application/json; charset=utf-8" },
+        "body": {
+          "items": [
+            { "id": "1", "title": "Подготовить отчёт", "status": "active" },
+            { "id": "2", "title": "Проверить макет", "status": "done" }
+          ]
+        }
+      },
+      {
+        "url": "**/api/items",
+        "method": "GET",
+        "status": 200,
+        "headers": { "content-type": "application/json; charset=utf-8" },
+        "body": { "items": [] }
+      },
+      {
+        "url": "**/api/items",
+        "method": "GET",
+        "status": 200,
+        "headers": { "content-type": "application/json; charset=utf-8" },
+        "body": {
+          "items": [
+            {
+              "id": "edge-1",
+              "title": "Очень длинный заголовок задачи для проверки переноса и отсутствия горизонтального переполнения: 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+              "amount": -1234567,
+              "status": "edge",
+              "note": "edge case"
+            }
+          ]
+        }
+      },
+      {
+        "url": "**/api/items",
+        "method": "GET",
+        "status": 200,
+        "headers": { "content-type": "application/json; charset=utf-8" },
+        "delayMs": 2000,
+        "body": {
+          "items": [
+            { "id": "loading-1", "title": "Задача после загрузки", "status": "active" }
+          ]
+        }
+      },
+      {
+        "url": "**/api/items",
+        "method": "GET",
+        "status": 500,
+        "headers": { "content-type": "application/json; charset=utf-8" },
+        "body": { "error": "Internal Server Error", "code": 500 }
+      }
+    ]
+  },
+  "devices": {
+    "classes": ["all"],
+    "orientation": "portrait"
+  },
+  "modules": {
+    "enabled": ["smoke", "layout"],
+    "disabled": ["visual-regression"]
+  },
+  "matrix": {
+    "colorScheme": ["light", "dark"],
+    "reducedMotion": ["no-preference"],
+    "orientation": ["portrait"],
+    "network": ["online"],
+    "cpuThrottle": [1],
+    "dataStates": ["default", "empty", "edge", "loading", "error"]
+  },
+  "steps": [
+    { "action": "goto", "url": "/" },
+    { "action": "waitFor", "target": { "testId": "app-shell" }, "state": "visible", "timeoutMs": 10000 },
+    { "action": "waitFor", "target": { "testId": "loading-indicator" }, "state": "hidden", "timeoutMs": 12000 },
+    { "action": "assertVisible", "target": { "testId": "page-title" } },
+    { "action": "assertVisible", "target": { "testId": "data-panel" } },
+    { "action": "checkLayout", "target": { "testId": "app-shell" }, "checks": ["no-horizontal-overflow", "tap-target-size"] },
+    {
+      "action": "checkMotion",
+      "target": { "testId": "odometer-value" },
+      "trigger": "tap",
+      "triggerTarget": { "testId": "animate-button" },
+      "property": "transform",
+      "durationMs": 800,
+      "sampleAtRatio": 0.5,
+      "maxFrameMs": 200,
+      "maxHorizontalDriftPx": 2,
+      "captureMidframe": true
+    },
+    { "action": "checkReducedMotion", "maxDurationMs": 100 },
+    { "action": "tap", "target": { "testId": "tab-settings" } },
+    { "action": "assertVisible", "target": { "testId": "settings-panel" } },
+    { "action": "assertHidden", "target": { "testId": "tasks-panel" } },
+    { "action": "tap", "target": { "testId": "tab-tasks" } },
+    { "action": "assertVisible", "target": { "testId": "tasks-panel" } },
+    { "action": "tap", "target": { "testId": "open-modal" } },
+    { "action": "waitFor", "target": { "testId": "modal" }, "state": "visible", "timeoutMs": 3000 },
+    { "action": "assertText", "target": { "testId": "modal-title" }, "text": "Детали задачи" },
+    { "action": "pressKey", "key": "Escape" },
+    { "action": "assertHidden", "target": { "testId": "modal" } },
+    { "action": "tap", "target": { "testId": "open-drawer" } },
+    { "action": "waitFor", "target": { "testId": "drawer" }, "state": "visible", "timeoutMs": 3000 },
+    { "action": "tap", "target": { "testId": "close-drawer" } },
+    { "action": "assertHidden", "target": { "testId": "drawer" } },
+    { "action": "assertVisible", "target": { "testId": "delete-button" } },
+    { "action": "screenshot", "name": "home", "fullPage": false },
+    { "action": "tap", "target": { "testId": "about-link" } },
+    { "action": "waitFor", "target": { "testId": "about-title" }, "state": "visible", "timeoutMs": 5000 },
+    { "action": "assertText", "target": { "testId": "about-title" }, "text": "О демо-приложении" }
+  ],
+  "globalChecks": {
+    "consoleErrors": true,
+    "pageErrors": true,
+    "failedRequests": true,
+    "brokenImages": true,
+    "horizontalOverflow": true,
+    "minTapTargetPx": 44
+  },
+  "ignoreConsolePatterns": [
+    "Failed to load resource.*500",
+    "status of 500",
+    "\\(Internal Server Error\\)"
+  ],
+  "flows": [
+    {
+      "id": "fail-mode",
+      "name": "Намеренно падающий сценарий fail",
+      "description": "Режим ?mode=fail: JS-ошибка, горизонтальный скролл, HTTP 500 от /api/fail и проверка телепортирующей анимации через checkMotion.",
+      "steps": [
+        { "action": "goto", "url": "/?mode=fail" },
+        { "action": "waitFor", "target": { "testId": "fail-banner" }, "state": "visible", "timeoutMs": 5000 },
+        { "action": "assertText", "target": { "testId": "fail-banner" }, "text": "Режим ошибки fail" },
+        {
+          "action": "checkMotion",
+          "target": { "testId": "teleport-number" },
+          "trigger": "tap",
+          "triggerTarget": { "testId": "teleport-button" },
+          "property": "transform",
+          "durationMs": 300,
+          "sampleAtRatio": 0.5,
+          "maxFrameMs": 200,
+          "maxHorizontalDriftPx": 2
+        }
+      ]
+    }
+  ]
+}
