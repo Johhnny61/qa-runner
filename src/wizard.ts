@@ -4,6 +4,7 @@ import {
   ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
   ANALYZE_DEFAULT_MODEL,
   listOpencodeModels,
+  type AuthMode,
 } from "./analyze.js";
 import type { DeviceSelector, Orientation } from "./contracts/schema.js";
 import {
@@ -42,6 +43,7 @@ export interface AnalyzeWizardDefaults {
   readonly maxFixAttempts?: number;
   readonly dryRun?: boolean;
   readonly keepTmp?: boolean;
+  readonly authMode?: AuthMode;
 }
 
 export interface AnalyzeWizardResult {
@@ -50,6 +52,7 @@ export interface AnalyzeWizardResult {
   readonly maxFixAttempts: number;
   readonly dryRun: boolean;
   readonly keepTmp: boolean;
+  readonly authMode: AuthMode;
 }
 
 export type AnalyzeNextAction = "exit" | "validate" | "run-fast";
@@ -88,21 +91,30 @@ function rawPrompt<T>(
   stdout.write(HIDE_CURSOR);
 
   let rendered = 0;
-  const clearRendered = (): void => {
+  const moveToMenuStart = (): void => {
+    stdout.write("\r");
+    if (rendered > 1) stdout.write(`\x1b[${rendered - 1}A`);
+  };
+  const eraseRendered = (): void => {
     if (rendered > 0) {
-      stdout.write(`\x1b[${rendered}A\r\x1b[J`);
+      moveToMenuStart();
+      stdout.write("\x1b[J");
       rendered = 0;
-    } else {
-      stdout.write("\r\x1b[2K");
     }
   };
   const render = (): void => {
     const rawColumns = stdout.columns;
     const columns = rawColumns !== undefined && rawColumns > 0 ? rawColumns : 80;
     const lines = buildLines().map((line) => truncateAnsi(line, Math.max(20, columns - 1)));
-    clearRendered();
-    for (const line of lines) stdout.write(`${CLEAR_LINE}${line}\r\n`);
-    rendered = lines.length;
+    const safeLines = lines.length > 0 ? lines : [""];
+    if (rendered > 0) {
+      moveToMenuStart();
+      stdout.write("\x1b[J");
+    } else {
+      stdout.write("\r");
+    }
+    stdout.write(safeLines.map((line) => `${CLEAR_LINE}${line}`).join("\r\n"));
+    rendered = safeLines.length;
   };
 
   return new Promise<T>((resolvePromise, rejectPromise) => {
@@ -114,7 +126,7 @@ function rawPrompt<T>(
         // Terminal may already be gone.
       }
       stdin.pause();
-      clearRendered();
+      eraseRendered();
       stdout.write(SHOW_CURSOR);
     };
     const finish = (value: T): void => {
@@ -170,7 +182,7 @@ async function selectOne(
     const lines: string[] = [];
     const counter =
       maxVisible < options.length ? ui.dim(` · ${index + 1}/${options.length}`) : "";
-    lines.push(`${ui.bold(title)}${counter}`);
+    lines.push(`${ui.heading(title)}${counter}`);
     if (settings.subtitle) lines.push(ui.dim(settings.subtitle));
     const start = windowStart();
     const end = Math.min(options.length, start + maxVisible);
@@ -247,7 +259,7 @@ async function selectMany(
 
   const picked = await rawPrompt(
     () => [
-      ui.bold(title),
+      ui.heading(title),
       ...options.map((option, optionIndex) => {
         const cursor = optionIndex === index ? ui.cyan(">") : " ";
         const checked = selected.has(option.value) ? "x" : " ";
@@ -381,17 +393,96 @@ function initialDevices(config: QaProjectConfig | undefined): string[] {
   return expanded.size > 0 ? [...expanded] : ["all"];
 }
 
+type RunPresetChoice = "fast" | "full" | "custom";
+
+interface RunPresetValues {
+  readonly devices: readonly string[];
+  readonly orientation: Orientation;
+  readonly matrix: QaConfigMatrixStrategy;
+  readonly explore: boolean;
+  readonly headed: boolean;
+  readonly recordAll: boolean;
+}
+
+const RUN_WIZARD_PRESETS: Readonly<Record<"fast" | "full", RunPresetValues>> = {
+  fast: {
+    devices: ["ios-phone", "android-phone"],
+    orientation: "portrait",
+    matrix: "smoke",
+    explore: false,
+    headed: false,
+    recordAll: false,
+  },
+  full: {
+    devices: ["all"],
+    orientation: "both",
+    matrix: "pairwise",
+    explore: true,
+    headed: false,
+    recordAll: false,
+  },
+};
+
 /** Interactive qa run wizard. The caller decides whether TTY/flag conditions allow it. */
 export async function runWizard(options: {
   readonly cwd: string;
   readonly config?: QaProjectConfig;
+  readonly preset?: "fast" | "full";
 }): Promise<WizardResult> {
   const { cwd, config } = options;
   const detection = await detectProject(cwd);
 
-  console.log("");
-  console.log(`${ui.bold("Мастер qa run")} ${ui.dim("(Esc или Ctrl+C — отмена)")}`);
+  console.log(ui.title("Мастер qa run", "(Esc или Ctrl+C — отмена)"));
   console.log(ui.separator(58));
+
+  const presetOptions: Option[] = [
+    {
+      value: "fast",
+      label: "fast — ios-phone, android-phone; portrait; smoke; без explore",
+    },
+    { value: "full", label: "full — all; both; pairwise; explore" },
+    {
+      value: "custom",
+      label: config
+        ? "вручную — текущие значения qa/config.json"
+        : "вручную — выбрать устройства и параметры",
+    },
+  ];
+  const initialPreset: RunPresetChoice = options.preset ?? (config ? "custom" : "fast");
+  const presetChoice = (await selectOne(
+    "Пресет",
+    presetOptions,
+    pickIndex(
+      presetOptions.map((option) => option.value),
+      initialPreset,
+      "custom",
+    ),
+  )) as RunPresetChoice;
+
+  let initialDeviceValues: string[];
+  let initialOrientation: Orientation;
+  let initialMatrix: QaConfigMatrixStrategy;
+  let initialExtras: string[];
+  if (presetChoice === "custom") {
+    initialDeviceValues = initialDevices(config);
+    initialOrientation = config?.orientation ?? "portrait";
+    initialMatrix = config?.matrix ?? "smoke";
+    initialExtras = [
+      ...(config?.explore === true ? ["explore"] : []),
+      ...(config?.headed === true ? ["headed"] : []),
+      ...(config?.recordAll === true ? ["recordAll"] : []),
+    ];
+  } else {
+    const preset = RUN_WIZARD_PRESETS[presetChoice];
+    initialDeviceValues = [...preset.devices];
+    initialOrientation = preset.orientation;
+    initialMatrix = preset.matrix;
+    initialExtras = [
+      ...(preset.explore ? ["explore"] : []),
+      ...(preset.headed ? ["headed"] : []),
+      ...(preset.recordAll ? ["recordAll"] : []),
+    ];
+  }
 
   const initialTarget =
     config?.targetType === "vite-pwa" || config?.targetType === "web-url"
@@ -424,7 +515,7 @@ export async function runWizard(options: {
     { value: "all", label: "all — все 5 базовых классов" },
     ...BASE_DEVICES.map((value) => ({ value, label: value })),
   ];
-  const selectedDevices = await selectMany("Устройства", deviceOptions, initialDevices(config), {
+  const selectedDevices = await selectMany("Устройства", deviceOptions, initialDeviceValues, {
     allValue: "all",
     allChildren: BASE_DEVICES,
     emptyError: "Выберите хотя бы одно устройство",
@@ -432,16 +523,14 @@ export async function runWizard(options: {
   const devices: DeviceSelector[] =
     selectedDevices.includes("all") ? ["all"] : (selectedDevices as DeviceSelector[]);
 
+  const orientationValues = ["portrait", "landscape", "both"] as const;
   const orientation = (await selectOne(
     "Ориентация",
-    [
-      { value: "portrait", label: "portrait" },
-      { value: "landscape", label: "landscape" },
-      { value: "both", label: "both" },
-    ],
-    Math.max(0, ["portrait", "landscape", "both"].indexOf(config?.orientation ?? "portrait")),
+    orientationValues.map((value) => ({ value, label: value })),
+    pickIndex(orientationValues, initialOrientation, "portrait"),
   )) as Orientation;
 
+  const matrixValues = ["smoke", "pairwise", "full"] as const;
   const matrix = (await selectOne(
     "Матрица",
     [
@@ -449,7 +538,7 @@ export async function runWizard(options: {
       { value: "pairwise", label: "pairwise — попарное покрытие" },
       { value: "full", label: "full — полное произведение" },
     ],
-    Math.max(0, ["smoke", "pairwise", "full"].indexOf(config?.matrix ?? "smoke")),
+    pickIndex(matrixValues, initialMatrix, "smoke"),
   )) as QaConfigMatrixStrategy;
 
   const extras = await selectMany(
@@ -459,11 +548,7 @@ export async function runWizard(options: {
       { value: "headed", label: "headed — показывать окна браузера" },
       { value: "recordAll", label: "record-all — видео для всех кейсов" },
     ],
-    [
-      ...(config?.explore === true ? ["explore"] : []),
-      ...(config?.headed === true ? ["headed"] : []),
-      ...(config?.recordAll === true ? ["recordAll"] : []),
-    ],
+    initialExtras,
     { allowEmpty: true },
   );
   const explore = extras.includes("explore");
@@ -493,11 +578,42 @@ export async function runWizard(options: {
     recordAll,
   };
 
-  console.log("");
+  const selectedPreset = presetChoice === "custom" ? undefined : RUN_WIZARD_PRESETS[presetChoice];
+  const presetChanged =
+    selectedPreset !== undefined &&
+    (devices.join(",") !== selectedPreset.devices.join(",") ||
+      orientation !== selectedPreset.orientation ||
+      matrix !== selectedPreset.matrix ||
+      explore !== selectedPreset.explore ||
+      headed !== selectedPreset.headed ||
+      recordAll !== selectedPreset.recordAll);
+  const presetSummary =
+    presetChoice === "custom"
+      ? "вручную"
+      : presetChanged
+        ? `${presetChoice} (с изменениями)`
+        : presetChoice;
+  const extraSummary = [
+    explore ? "explore" : "",
+    headed ? "headed" : "",
+    recordAll ? "record-all" : "",
+  ].filter(Boolean);
+
+  console.log(ui.heading("Сводка перед запуском"));
+  console.log(`  ${ui.bold("Пресет:")} ${presetSummary}`);
   console.log(
-    `${ui.bold("Итог:")} ${targetType}, ${devices.join(",")}, ${orientation}, ${matrix}` +
-      `${explore ? ", explore" : ""}${headed ? ", headed" : ""}${recordAll ? ", record-all" : ""}`,
+    `  ${ui.bold("Цель:")} ${targetType} · ${baseUrl}` +
+      (serverCommand
+        ? ` · server: ${serverCommand}`
+        : targetType === "vite-pwa"
+          ? " · без запуска сервера"
+          : ""),
   );
+  console.log(`  ${ui.bold("Устройства:")} ${devices.join(", ")}`);
+  console.log(`  ${ui.bold("Ориентация:")} ${orientation}`);
+  console.log(`  ${ui.bold("Матрица:")} ${matrix}`);
+  console.log(`  ${ui.bold("Опции:")} ${extraSummary.length > 0 ? extraSummary.join(", ") : "нет"}`);
+  console.log(`  ${ui.bold("Сохранить в qa/config.json:")} ${save ? "да" : "нет"}`);
   return { config: result, save };
 }
 
@@ -508,8 +624,7 @@ export async function runAnalyzeWizard(options: {
   readonly opencodeBin?: string;
 }): Promise<AnalyzeWizardResult> {
   const { cwd, defaults } = options;
-  console.log("");
-  console.log(`${ui.bold("Мастер qa analyze")} ${ui.dim("(Esc или Ctrl+C — отмена)")}`);
+  console.log(ui.title("Мастер qa analyze", "(Esc или Ctrl+C — отмена)"));
   console.log(ui.separator(58));
   console.log(ui.dim("Получаю список моделей: opencode models…"));
   const listed = await listOpencodeModels({
@@ -581,6 +696,30 @@ export async function runAnalyzeWizard(options: {
     ),
   );
 
+  const authModeValues = ["off", "auto", "mock-session", "storage-state"] as const;
+  const authMode = (await selectOne(
+    "Тестовая авторизация (--auth-mode)",
+    [
+      {
+        value: "off",
+        label: "off — не анализировать авторизацию (по умолчанию)",
+      },
+      {
+        value: "auto",
+        label: "auto — найти auth-guard и выбрать mock-session или storage-state",
+      },
+      {
+        value: "mock-session",
+        label: "mock-session — mockRoutes + synthetic seed (localStorage/sessionStorage/cookies)",
+      },
+      {
+        value: "storage-state",
+        label: "storage-state — Playwright storageState (qa/.auth/storage-state.json)",
+      },
+    ],
+    pickIndex(authModeValues, defaults?.authMode ?? "off", "off"),
+  )) as AuthMode;
+
   const mode = await selectOne(
     "Режим",
     [
@@ -601,18 +740,16 @@ export async function runAnalyzeWizard(options: {
       defaults?.keepTmp ? 1 : 0,
     )) === "yes";
 
-  console.log("");
   console.log(
-    `${ui.bold("Итог:")} модель=${model}, concurrency=${concurrency}, ` +
-      `max-fix-attempts=${maxFixAttempts}, режим=${dryRun ? "dry-run" : "обычный"}, ` +
-      `keep-tmp=${keepTmp ? "да" : "нет"}`,
+    `${ui.heading("Итог:")} модель=${model}, concurrency=${concurrency}, ` +
+      `max-fix-attempts=${maxFixAttempts}, auth-mode=${authMode}, ` +
+      `режим=${dryRun ? "dry-run" : "обычный"}, keep-tmp=${keepTmp ? "да" : "нет"}`,
   );
-  return { model, concurrency, maxFixAttempts, dryRun, keepTmp };
+  return { model, concurrency, maxFixAttempts, dryRun, keepTmp, authMode };
 }
 
 /** Offer the next step after a successful interactive qa analyze run. */
 export async function promptAnalyzeNextAction(): Promise<AnalyzeNextAction> {
-  console.log("");
   const value = await selectOne(
     "Следующее действие",
     [
@@ -623,4 +760,47 @@ export async function promptAnalyzeNextAction(): Promise<AnalyzeNextAction> {
     0,
   );
   return value as AnalyzeNextAction;
+}
+
+export type RunNextAction =
+  | "report"
+  | "trace"
+  | "prompt-fix"
+  | "analyze"
+  | "analyze-auth"
+  | "exit";
+
+export interface RunNextActionOptions {
+  readonly hasFailures: boolean;
+  readonly hasTrace?: boolean;
+  readonly hasAuthFailure?: boolean;
+}
+
+/** Offer the next step after an interactive qa run. Only called from TTY. */
+export async function promptRunNextAction(options: RunNextActionOptions): Promise<RunNextAction> {
+  const items: Option[] = [{ value: "report", label: "qa report — открыть отчёт в браузере" }];
+  if (options.hasFailures) {
+    if (options.hasTrace === true) {
+      items.push({
+        value: "trace",
+        label: "открыть trace первого падения (trace.zip)",
+      });
+    }
+    if (options.hasAuthFailure === true) {
+      items.push({
+        value: "analyze-auth",
+        label: "qa analyze --auth-mode auto — подготовить тестовую авторизацию и обновить план",
+      });
+    }
+    items.push(
+      {
+        value: "prompt-fix",
+        label: "qa prompt fix --copy — скопировать и показать промт для ИИ",
+      },
+      { value: "analyze", label: "qa analyze — обновить локаторы и план" },
+    );
+  }
+  items.push({ value: "exit", label: options.hasFailures ? "выйти (код 1)" : "выйти" });
+  const value = await selectOne("Следующее действие", items, 0);
+  return value as RunNextAction;
 }

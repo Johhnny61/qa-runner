@@ -4,11 +4,14 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { TestPlanSchema } from "./contracts/schema.js";
+import { PlaywrightStorageStateSchema, TestPlanSchema } from "./contracts/schema.js";
 import { RunnerConfigError } from "./engine/runner.js";
 import { createUi, truncateAnsi, type Ui } from "./ui.js";
 
 export const ANALYZE_DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
+export const AUTH_MODES = ["off", "auto", "mock-session", "storage-state"] as const;
+export type AuthMode = (typeof AUTH_MODES)[number];
+export const ANALYZE_DEFAULT_AUTH_MODE: AuthMode = "off";
 export const ANALYZE_DEFAULT_CONCURRENCY = 2;
 export const ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS = 2;
 /** 0 disables the per-worker time limit: opencode runs until it exits or fails. */
@@ -21,6 +24,9 @@ export const OPENCODE_BREW_FORMULA = "anomalyco/tap/opencode-v2";
 const PROGRESS_HEARTBEAT_MS = 15_000;
 
 const TMP_REL = "qa/.tmp";
+const AUTH_DIR_REL = "qa/.auth";
+const AUTH_MOCK_SESSION_REL = "qa/.auth/mock-session.json";
+const AUTH_STORAGE_STATE_REL = "qa/.auth/storage-state.json";
 const SCHEMA_REL = "qa/schema.json";
 const PLAN_REL = "qa/test-plan.json";
 const MAX_OUTPUT_CHARS = 200_000;
@@ -57,6 +63,7 @@ export interface AnalyzeOptions {
   opencodeBin?: string;
   installOpencode?: boolean;
   noInteractive?: boolean;
+  authMode?: AuthMode;
   onProgress?: (message: string) => void;
   onStatus?: (message: string) => void;
 }
@@ -118,12 +125,16 @@ export interface AnalyzeResult {
   missingTestIds: MissingTestId[];
   stats: { routes: number; api: number; testIds: number; flows: number; steps: number };
   tmpRemoved: boolean;
+  authMode?: AuthMode;
+  authDetected?: boolean;
+  authGenerated?: string[];
+  authSummary?: string;
 }
 
 type JsonObject = { [key: string]: unknown };
 
 interface AnalysisTask {
-  id: "stack-routes" | "selectors" | "flows";
+  id: "stack-routes" | "selectors" | "flows" | "auth";
   outputPath: string;
   outputRel: string;
   logPath: string;
@@ -174,6 +185,13 @@ function parsePositiveInteger(flag: string, value: string, min: number): number 
   return parsed;
 }
 
+export function parseAuthMode(value: string): AuthMode {
+  if ((AUTH_MODES as readonly string[]).includes(value)) return value as AuthMode;
+  throw new RunnerConfigError(
+    `Invalid value for --auth-mode: "${value}" (expected ${AUTH_MODES.join(" | ")})`,
+  );
+}
+
 export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
   const options: AnalyzeOptions = {
     model: ANALYZE_DEFAULT_MODEL,
@@ -181,6 +199,7 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
     maxFixAttempts: ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
     keepTmp: false,
     dryRun: false,
+    authMode: ANALYZE_DEFAULT_AUTH_MODE,
   };
   let wizard = false;
   let noInteractive = false;
@@ -217,7 +236,8 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
       flag === "--model" ||
       flag === "--concurrency" ||
       flag === "--max-fix-attempts" ||
-      flag === "--task-timeout-ms"
+      flag === "--task-timeout-ms" ||
+      flag === "--auth-mode"
     ) {
       let value = inlineValue;
       if (value === undefined) {
@@ -238,6 +258,8 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
         options.concurrency = parsePositiveInteger(flag, value, 1);
       } else if (flag === "--max-fix-attempts") {
         options.maxFixAttempts = parsePositiveInteger(flag, value, 0);
+      } else if (flag === "--auth-mode") {
+        options.authMode = parseAuthMode(value);
       } else {
         options.timeoutMs = parsePositiveInteger(flag, value, 0);
       }
@@ -835,14 +857,20 @@ function extractAllowedActions(schema: JsonObject): string[] {
   return [...DEFAULT_ACTIONS];
 }
 
-function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): AnalysisTask[] {
+function buildTaskDefinitions(
+  cwd: string,
+  schemaActions: readonly string[],
+  authMode: AuthMode = ANALYZE_DEFAULT_AUTH_MODE,
+): AnalysisTask[] {
   const tmpDir = resolve(cwd, TMP_REL);
   const stackRel = `${TMP_REL}/stack-routes.json`;
   const selectorsRel = `${TMP_REL}/selectors.json`;
   const flowsRel = `${TMP_REL}/flows.json`;
+  const authRel = `${TMP_REL}/auth.json`;
   const stackLogRel = `${TMP_REL}/stack-routes.log`;
   const selectorsLogRel = `${TMP_REL}/selectors.log`;
   const flowsLogRel = `${TMP_REL}/flows.log`;
+  const authLogRel = `${TMP_REL}/auth.log`;
   const actionsText = schemaActions.join(", ");
 
   const stackPrompt = [
@@ -912,7 +940,34 @@ function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): An
     "After writing the file, reply with a one-line confirmation only.",
   ].join("\n");
 
-  return [
+  const authPrompt = [
+    "You are an isolated headless QA analysis worker with fresh context.",
+    `Project working directory: ${cwd}`,
+    `Test auth mode requested: ${authMode}.`,
+    "Inspect the project's source code only to locate authentication guards/middleware, protected routes, auth/login/logout/refresh routes and API endpoints, and the exact localStorage/sessionStorage/cookie keys and cookie names used for authentication.",
+    "Do NOT query any database. Do NOT call external OAuth/SSO/network endpoints. Do NOT run servers, install packages or run destructive commands. Do NOT read .env files, secrets directories, private keys or credential dumps.",
+    "Never copy real tokens, passwords or secrets: use synthetic placeholder values prefixed with qa-mock- and never real credentials.",
+    "Do not modify any project file.",
+    `Your ONLY write target is this file: ${authRel}`,
+    "Write strictly valid JSON (UTF-8, no markdown fences, no comments) with this shape:",
+    "{",
+    '  "authDetected": true,',
+    '  "authGuards": ["middleware or file/guard description"],',
+    '  "storageKeys": [{"area": "local | session | cookie", "key": "storage key name"}],',
+    '  "cookieNames": ["cookie name"],',
+    '  "authRoutes": ["/login", "/api/auth/login"],',
+    '  "loginRoute": "/login",',
+    '  "protectedRoutes": ["/dashboard"],',
+    '  "recommendedMode": "mock-session | storage-state",',
+    '  "mockRoutes": [{"url": "/api/auth/session", "method": "GET", "status": 200, "body": {"authenticated": true, "user": {"id": "qa-mock-user", "email": "qa-mock@example.test"}, "token": "qa-mock-session-token-not-a-secret"}}],',
+    '  "seed": {"localStorage": {"authToken": "qa-mock-session-token-not-a-secret"}, "sessionStorage": {}, "cookies": [{"name": "session", "value": "qa-mock-session-not-a-secret", "path": "/"}]},',
+    '  "notes": "short notes"',
+    "}",
+    "Include exact storage/cookie key names found in code, synthetic seed values for them, and mockRoutes for the auth API endpoints so E2E can run without a real backend or OAuth.",
+    "After writing the file, reply with a one-line confirmation only.",
+  ].join("\n");
+
+  const tasks: AnalysisTask[] = [
     {
       id: "stack-routes",
       outputPath: resolve(tmpDir, "stack-routes.json"),
@@ -938,6 +993,17 @@ function buildTaskDefinitions(cwd: string, schemaActions: readonly string[]): An
       prompt: flowsPrompt,
     },
   ];
+  if (authMode !== "off") {
+    tasks.push({
+      id: "auth",
+      outputPath: resolve(tmpDir, "auth.json"),
+      outputRel: authRel,
+      logPath: resolve(tmpDir, "auth.log"),
+      logRel: authLogRel,
+      prompt: authPrompt,
+    });
+  }
+  return tasks;
 }
 
 function appendCapped(current: string, chunk: string): string {
@@ -1902,13 +1968,479 @@ function normalizeStackPayload(payload: unknown): JsonObject {
   return { ...root, ...(Object.keys(nested).length > 0 ? nested : {}) };
 }
 
+type AuthEffectiveMode = "mock-session" | "storage-state";
+
+interface NormalizedAuthPayload {
+  readonly detected: boolean;
+  readonly authGuards: string[];
+  readonly storageKeys: Array<{ area: "local" | "session" | "cookie"; key: string }>;
+  readonly cookieNames: string[];
+  readonly authRoutes: string[];
+  readonly loginRoute?: string;
+  readonly protectedRoutes: string[];
+  readonly mockRoutes: JsonObject[];
+  readonly seed: {
+    localStorage: Record<string, string>;
+    sessionStorage: Record<string, string>;
+    cookies: JsonObject[];
+  };
+  readonly recommendedMode?: AuthEffectiveMode;
+  readonly notes?: string;
+}
+
+interface PreparedAuthPlan {
+  readonly mode: AuthEffectiveMode;
+  readonly detected: boolean;
+  readonly mockRoutes: JsonObject[];
+  readonly targetAuth: JsonObject;
+  readonly storageStatePath?: string;
+  readonly generatedFiles: string[];
+  readonly summary: string;
+}
+
+function safeSyntheticValue(key: string): string {
+  if (/token|jwt|access|refresh|bearer|auth/i.test(key)) return "qa-mock-token-not-a-secret";
+  if (/user|profile|account|email|name/i.test(key)) return "qa-mock-user";
+  if (/session|sid/i.test(key)) return "qa-mock-session-not-a-secret";
+  return "qa-mock-value-not-a-secret";
+}
+
+function sanitizeMockSeedValue(value: unknown, key: string): string {
+  if (typeof value !== "string") return safeSyntheticValue(key);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 512) return safeSyntheticValue(key);
+  if (/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(trimmed)) return safeSyntheticValue(key);
+  if (/^(?:sk|ghp|gho|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}/i.test(trimmed)) return safeSyntheticValue(key);
+  return trimmed;
+}
+
+function normalizeStringRecord(raw: unknown): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!isObject(raw)) return result;
+  for (const [rawKey, value] of Object.entries(raw)) {
+    const key = rawKey.trim().slice(0, 512);
+    if (!key) continue;
+    result[key] = sanitizeMockSeedValue(value, key);
+    if (Object.keys(result).length >= 128) break;
+  }
+  return result;
+}
+
+function normalizeAuthStorageKeys(
+  raw: unknown,
+): Array<{ area: "local" | "session" | "cookie"; key: string }> {
+  const out: Array<{ area: "local" | "session" | "cookie"; key: string }> = [];
+  const seen = new Set<string>();
+  const areaFrom = (value: unknown): "local" | "session" | "cookie" => {
+    const text = typeof value === "string" ? value.toLowerCase() : "";
+    if (text.includes("session")) return "session";
+    if (text.includes("cookie")) return "cookie";
+    return "local";
+  };
+  const add = (initialArea: "local" | "session" | "cookie", rawKey: string): void => {
+    let area = initialArea;
+    let key = rawKey.trim();
+    if (!key) return;
+    const prefix = /^(localStorage|local|sessionStorage|session|cookies?|cookie)[:.](\S.*)$/i.exec(key);
+    if (prefix) {
+      area = areaFrom(prefix[1]);
+      key = prefix[2]!.trim();
+    }
+    key = key.slice(0, 512);
+    if (!key) return;
+    const id = `${area}|${key}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push({ area, key });
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (out.length >= 128) break;
+      if (typeof item === "string") {
+        add("local", item);
+      } else if (isObject(item)) {
+        const key = item.key ?? item.name ?? item.storageKey;
+        if (typeof key === "string") {
+          add(areaFrom(item.area ?? item.storage ?? item.type), key);
+        }
+      }
+    }
+  } else if (isObject(raw)) {
+    for (const [areaName, list] of Object.entries(raw)) {
+      if (out.length >= 128) break;
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (out.length >= 128) break;
+          if (typeof item === "string") add(areaFrom(areaName), item);
+          else if (isObject(item)) {
+            const key = item.key ?? item.name ?? item.storageKey;
+            if (typeof key === "string") add(areaFrom(item.area ?? areaName), key);
+          }
+        }
+      } else if (typeof list === "string") {
+        add(areaFrom(areaName), list);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeAuthNames(raw: unknown, maxItems: number, maxLen: number): string[] {
+  const out: string[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (const item of raw) {
+    if (out.length >= maxItems) break;
+    let value: string | undefined;
+    if (typeof item === "string") value = item;
+    else if (isObject(item)) {
+      const primary = item.name ?? item.key ?? item.path ?? item.url ?? item.route ?? item.guard ?? item.description;
+      if (typeof primary === "string") {
+        const file = item.file;
+        value =
+          typeof file === "string" && file.trim() && !primary.includes(file)
+            ? `${file.trim()}: ${primary}`
+            : primary;
+      }
+    }
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim().slice(0, maxLen);
+    if (!trimmed || out.includes(trimmed)) continue;
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function normalizeAuthRoutes(raw: unknown): string[] {
+  const out: string[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (const item of raw) {
+    if (out.length >= 128) break;
+    let value: unknown = item;
+    if (isObject(item)) value = item.path ?? item.url ?? item.route ?? item.endpoint;
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim().slice(0, 2048);
+    if (!trimmed || (!trimmed.startsWith("/") && !/^https?:\/\//i.test(trimmed))) continue;
+    if (!out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+function mockSessionBody(): JsonObject {
+  return {
+    authenticated: true,
+    user: {
+      id: "qa-mock-user",
+      name: "QA Mock User",
+      email: "qa-mock@example.test",
+      role: "tester",
+    },
+    token: "qa-mock-session-token-not-a-secret",
+  };
+}
+
+function normalizeAuthPayload(payload: unknown): NormalizedAuthPayload {
+  const base = isObject(payload) ? payload : {};
+  const nested = isObject(base.auth) ? base.auth : {};
+  const root: JsonObject = { ...base, ...nested };
+
+  const authGuards = normalizeAuthNames(root.authGuards ?? root.guards, 64, 500);
+  const storageKeys = normalizeAuthStorageKeys(root.storageKeys ?? root.storage ?? root.keys);
+  const cookieNames = normalizeAuthNames(root.cookieNames ?? root.cookieKeys, 64, 256);
+  const authRoutes = normalizeAuthRoutes(
+    root.authRoutes ?? root.authEndpoints ?? root.authApiRoutes ?? root.routes ?? root.endpoints,
+  );
+  const protectedRoutes = normalizeAuthRoutes(root.protectedRoutes ?? root.protectedPaths);
+
+  let loginRoute = truncateString(root.loginRoute ?? root.loginPath ?? root.signInRoute, 2048);
+  if (loginRoute === undefined) {
+    loginRoute = authRoutes.find(
+      (route) => /(?:^|\/)(?:login|signin|sign-in|auth)(?:\/|$|\?)/i.test(route) && !/\/api\//i.test(route),
+    );
+  }
+
+  const rawSeed = isObject(root.seed)
+    ? root.seed
+    : isObject(root.storageSeed)
+      ? root.storageSeed
+      : {};
+  const localStorage = normalizeStringRecord(rawSeed.localStorage ?? root.localStorage);
+  const sessionStorage = normalizeStringRecord(rawSeed.sessionStorage ?? root.sessionStorage);
+
+  const rawCookies = Array.isArray(rawSeed.cookies)
+    ? rawSeed.cookies
+    : Array.isArray(root.cookies)
+      ? root.cookies
+      : [];
+  const cookies: JsonObject[] = [];
+  for (const entry of rawCookies) {
+    if (cookies.length >= 128) break;
+    if (typeof entry === "string") {
+      const name = entry.trim().slice(0, 256);
+      if (name && !cookieNames.includes(name)) cookieNames.push(name);
+      continue;
+    }
+    if (!isObject(entry)) continue;
+    const name = truncateString(entry.name ?? entry.key, 256);
+    if (name === undefined) continue;
+    const cookie: JsonObject = {
+      name,
+      value: sanitizeMockSeedValue(entry.value, name),
+      path: truncateString(entry.path, 2048) ?? "/",
+    };
+    const domain = truncateString(entry.domain, 253);
+    if (domain !== undefined) cookie.domain = domain;
+    const url = truncateString(entry.url, 2048);
+    if (url !== undefined) cookie.url = url;
+    if (typeof entry.expires === "number" && Number.isFinite(entry.expires)) cookie.expires = entry.expires;
+    if (typeof entry.httpOnly === "boolean") cookie.httpOnly = entry.httpOnly;
+    if (typeof entry.secure === "boolean") cookie.secure = entry.secure;
+    if (entry.sameSite === "Strict" || entry.sameSite === "Lax" || entry.sameSite === "None") {
+      cookie.sameSite = entry.sameSite;
+    }
+    cookies.push(cookie);
+  }
+
+  for (const entry of storageKeys) {
+    if (entry.area === "local" && !(entry.key in localStorage)) {
+      localStorage[entry.key] = safeSyntheticValue(entry.key);
+    } else if (entry.area === "session" && !(entry.key in sessionStorage)) {
+      sessionStorage[entry.key] = safeSyntheticValue(entry.key);
+    } else if (entry.area === "cookie" && !cookieNames.includes(entry.key)) {
+      cookieNames.push(entry.key);
+    }
+  }
+  const existingCookieNames = new Set(
+    cookies.map((cookie) => (typeof cookie.name === "string" ? cookie.name : "")),
+  );
+  for (const name of cookieNames) {
+    if (cookies.length >= 128) break;
+    if (existingCookieNames.has(name)) continue;
+    cookies.push({ name, value: safeSyntheticValue(name), path: "/" });
+    existingCookieNames.add(name);
+  }
+
+  let mockRoutes = normalizeMockRoutes(root.mockRoutes ?? root.authMockRoutes ?? root.mocks);
+  if (mockRoutes.length === 0) {
+    const apiAuthRoutes = authRoutes.filter(
+      (route) => /^\/api\//i.test(route) || /^\/auth\//i.test(route) || /\/api\/.*(?:auth|login|session|token|me|user)/i.test(route),
+    );
+    for (const url of apiAuthRoutes) {
+      if (mockRoutes.length >= 128) break;
+      const method = /login|signin|sign-in|logout|sign-out|register|signup|token|refresh/i.test(url)
+        ? "POST"
+        : "GET";
+      mockRoutes.push({ url, method, status: 200, body: mockSessionBody() });
+    }
+  }
+
+  const explicitDetected =
+    typeof root.authDetected === "boolean"
+      ? root.authDetected
+      : typeof root.detected === "boolean"
+        ? root.detected
+        : undefined;
+  const signals =
+    authGuards.length > 0 ||
+    storageKeys.length > 0 ||
+    cookieNames.length > 0 ||
+    authRoutes.length > 0 ||
+    protectedRoutes.length > 0;
+  const detected = explicitDetected === true || signals;
+  if (mockRoutes.length === 0 && detected) {
+    mockRoutes = [{ url: "/api/auth/session", method: "GET", status: 200, body: mockSessionBody() }];
+  }
+
+  const rawRecommended = root.recommendedMode ?? root.recommendedAuthMode;
+  const recommendedMode: AuthEffectiveMode | undefined =
+    rawRecommended === "storage-state"
+      ? "storage-state"
+      : rawRecommended === "mock-session"
+        ? "mock-session"
+        : undefined;
+  const notes = truncateString(root.notes, 1000);
+
+  return {
+    detected,
+    authGuards,
+    storageKeys,
+    cookieNames,
+    authRoutes,
+    ...(loginRoute !== undefined ? { loginRoute } : {}),
+    protectedRoutes,
+    mockRoutes,
+    seed: { localStorage, sessionStorage, cookies },
+    ...(recommendedMode !== undefined ? { recommendedMode } : {}),
+    ...(notes !== undefined ? { notes } : {}),
+  };
+}
+
+function parseBaseUrlParts(baseUrl: string): { origin: string; hostname: string; secure: boolean } {
+  try {
+    const url = new URL(baseUrl);
+    return { origin: url.origin, hostname: url.hostname, secure: url.protocol === "https:" };
+  } catch {
+    return { origin: "http://127.0.0.1:4173", hostname: "127.0.0.1", secure: false };
+  }
+}
+
+function buildStorageState(auth: NormalizedAuthPayload, baseUrl: string): JsonObject {
+  const { origin, hostname, secure } = parseBaseUrlParts(baseUrl);
+  const cookies = auth.seed.cookies.map((cookie) => {
+    const name = String(cookie.name ?? "");
+    const value = String(cookie.value ?? "");
+    let domain = typeof cookie.domain === "string" ? cookie.domain : hostname;
+    let path = typeof cookie.path === "string" ? cookie.path : "/";
+    if (typeof cookie.url === "string") {
+      try {
+        const url = new URL(cookie.url);
+        if (typeof cookie.domain !== "string") domain = url.hostname;
+        if (typeof cookie.path !== "string") path = url.pathname || "/";
+      } catch {
+        // Keep baseUrl-derived domain/path.
+      }
+    }
+    const sameSite =
+      cookie.sameSite === "Strict" || cookie.sameSite === "Lax" || cookie.sameSite === "None"
+        ? cookie.sameSite
+        : "Lax";
+    return {
+      name,
+      value,
+      domain,
+      path,
+      expires: typeof cookie.expires === "number" && Number.isFinite(cookie.expires) ? cookie.expires : -1,
+      httpOnly: cookie.httpOnly === true,
+      secure: cookie.secure === true || secure,
+      sameSite,
+    };
+  });
+  return {
+    cookies,
+    origins: [
+      {
+        origin,
+        localStorage: Object.entries(auth.seed.localStorage).map(([name, value]) => ({ name, value })),
+      },
+    ],
+  };
+}
+
+async function ensureGitignoreEntries(cwd: string, entries: readonly string[]): Promise<void> {
+  const ignorePath = resolve(cwd, ".gitignore");
+  let current = "";
+  try {
+    current = await readFile(ignorePath, "utf8");
+  } catch {
+    current = "";
+  }
+  const existing = new Set(
+    current
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean),
+  );
+  const missing = entries.filter((entry) => !existing.has(entry));
+  if (missing.length === 0) return;
+  const prefix = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
+  await writeFile(ignorePath, `${current}${prefix}${missing.join("\n")}\n`, "utf8");
+}
+
+async function prepareAuthPlan(
+  cwd: string,
+  requestedMode: AuthMode,
+  payload: unknown,
+  baseUrl: string,
+): Promise<PreparedAuthPlan> {
+  const auth = normalizeAuthPayload(payload);
+  const effectiveMode: AuthEffectiveMode =
+    requestedMode === "auto"
+      ? auth.recommendedMode ?? "mock-session"
+      : requestedMode === "storage-state"
+        ? "storage-state"
+        : "mock-session";
+
+  const targetAuth: JsonObject = { mode: effectiveMode, seed: auth.seed };
+  if (auth.mockRoutes.length > 0) targetAuth.mockRoutes = auth.mockRoutes;
+  if (auth.authGuards.length > 0) targetAuth.authGuards = auth.authGuards;
+  if (auth.storageKeys.length > 0) targetAuth.storageKeys = auth.storageKeys;
+  if (auth.cookieNames.length > 0) targetAuth.cookieNames = auth.cookieNames;
+  if (auth.authRoutes.length > 0) targetAuth.authRoutes = auth.authRoutes;
+  if (auth.protectedRoutes.length > 0) targetAuth.protectedRoutes = auth.protectedRoutes;
+  if (auth.loginRoute !== undefined) targetAuth.loginRoute = auth.loginRoute;
+
+  const authDir = resolve(cwd, AUTH_DIR_REL);
+  await mkdir(authDir, { recursive: true });
+  const generatedFiles: string[] = [];
+  let storageStatePath: string | undefined;
+
+  if (effectiveMode === "storage-state") {
+    const state = buildStorageState(auth, baseUrl);
+    const parsedState = PlaywrightStorageStateSchema.safeParse(state);
+    if (!parsedState.success) {
+      const details = parsedState.error.issues
+        .slice(0, 5)
+        .map((issue) => `${issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)"}: ${issue.message}`)
+        .join("; ");
+      throw new RunnerConfigError(`Generated storage state failed schema validation: ${details}`);
+    }
+    await writeFile(
+      resolve(cwd, AUTH_STORAGE_STATE_REL),
+      `${JSON.stringify(parsedState.data, null, 2)}\n`,
+      "utf8",
+    );
+    storageStatePath = AUTH_STORAGE_STATE_REL;
+    targetAuth.storageStatePath = AUTH_STORAGE_STATE_REL;
+    generatedFiles.push(AUTH_STORAGE_STATE_REL);
+  } else {
+    const mockSessionFile = {
+      schemaVersion: 1,
+      mode: "mock-session",
+      synthetic: true,
+      note: "Generated test session only. Contains synthetic qa-mock placeholders, no real credentials.",
+      seed: auth.seed,
+      mockRoutes: auth.mockRoutes,
+    };
+    await writeFile(
+      resolve(cwd, AUTH_MOCK_SESSION_REL),
+      `${JSON.stringify(mockSessionFile, null, 2)}\n`,
+      "utf8",
+    );
+    generatedFiles.push(AUTH_MOCK_SESSION_REL);
+  }
+
+  await ensureGitignoreEntries(cwd, ["qa/.tmp/", "qa/.auth/", "qa/.auth-state.json", "qa/auth-state.json"]);
+
+  const summary =
+    `режим=${effectiveMode}, обнаружена=${auth.detected ? "да" : "нет"}, ` +
+    `guard=${auth.authGuards.length}, ключей=${auth.storageKeys.length}, ` +
+    `cookies=${auth.cookieNames.length}, auth-маршрутов=${auth.authRoutes.length}, ` +
+    `mockRoutes=${auth.mockRoutes.length}` +
+    (generatedFiles.length > 0 ? `, файлы=${generatedFiles.join(", ")}` : "");
+
+  return {
+    mode: effectiveMode,
+    detected: auth.detected,
+    mockRoutes: auth.mockRoutes,
+    targetAuth,
+    ...(storageStatePath !== undefined ? { storageStatePath } : {}),
+    generatedFiles,
+    summary,
+  };
+}
+
 interface AssembledPlan {
   plan: JsonObject;
   missingTestIds: MissingTestId[];
   stats: { routes: number; api: number; testIds: number; flows: number; steps: number };
 }
 
-function assemblePlan(schema: JsonObject, stackPayload: unknown, selectorsPayload: unknown, flowsPayload: unknown): AssembledPlan {
+function assemblePlan(
+  schema: JsonObject,
+  stackPayload: unknown,
+  selectorsPayload: unknown,
+  flowsPayload: unknown,
+  authPlan?: PreparedAuthPlan,
+): AssembledPlan {
   const stack = normalizeStackPayload(stackPayload);
   const selectors = normalizeSelectorsPayload(selectorsPayload);
   const routes = extractRoutes(stack);
@@ -1922,12 +2454,27 @@ function assemblePlan(schema: JsonObject, stackPayload: unknown, selectorsPayloa
   const baseUrl = requiredString(stack.baseUrl, 2048) ?? "http://127.0.0.1:4173";
   const allowHosts = normalizeAllowHosts(stack.allowHosts);
   const mockRoutes = normalizeMockRoutes(stack.mockRoutes);
+  if (authPlan !== undefined) {
+    const seenRoutes = new Set(
+      mockRoutes.map((route) => `${String(route.method ?? "GET")} ${String(route.url ?? "")}`),
+    );
+    for (const route of authPlan.mockRoutes) {
+      const key = `${String(route.method ?? "GET")} ${String(route.url ?? "")}`;
+      if (seenRoutes.has(key)) continue;
+      seenRoutes.add(key);
+      mockRoutes.push(route);
+    }
+  }
   const target: JsonObject = { type: targetType, baseUrl, allowHosts, mockRoutes };
   const serverCommand = requiredString(stack.serverCommand, 2048);
   if (serverCommand !== undefined) target.serverCommand = serverCommand;
   const rootSelector = requiredString(stack.rootSelector, 512);
   if (rootSelector !== undefined) target.rootSelector = rootSelector;
   if (typeof stack.blockExternal === "boolean") target.blockExternal = stack.blockExternal;
+  if (authPlan !== undefined) {
+    target.auth = authPlan.targetAuth;
+    if (authPlan.storageStatePath !== undefined) target.storageStatePath = authPlan.storageStatePath;
+  }
 
   const classEnum = stringEnum(schema, ["properties", "devices", "properties", "classes", "items", "enum"]);
   const deviceClass = classEnum.includes("all") ? "all" : pickOne(classEnum, "desktop", "all");
@@ -2038,6 +2585,7 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
   const maxFixAttempts = options.maxFixAttempts ?? ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS;
   const keepTmp = options.keepTmp ?? false;
   const dryRun = options.dryRun ?? false;
+  const authMode = options.authMode ?? ANALYZE_DEFAULT_AUTH_MODE;
   const timeoutMs = resolveTimeoutMs(options);
   const onProgress = options.onProgress;
   const schemaPath = resolve(cwd, SCHEMA_REL);
@@ -2053,7 +2601,7 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
     } catch {
       // Dry-run stays read-only and tolerates a missing schema.
     }
-    const tasks = buildTaskDefinitions(cwd, actions);
+    const tasks = buildTaskDefinitions(cwd, actions, authMode);
     return {
       dryRun: true,
       model,
@@ -2073,6 +2621,9 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
       missingTestIds: [],
       stats: { routes: 0, api: 0, testIds: 0, flows: 0, steps: 0 },
       tmpRemoved: false,
+      authMode,
+      authDetected: false,
+      authGenerated: [],
     };
   }
 
@@ -2090,7 +2641,7 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
   }
   const schema = schemaParsed;
   const allowedActions = extractAllowedActions(schema);
-  const tasks = buildTaskDefinitions(cwd, allowedActions);
+  const tasks = buildTaskDefinitions(cwd, allowedActions, authMode);
   const opencode = await ensureOpencodeAvailable({
     cwd,
     ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
@@ -2116,7 +2667,13 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
 
     const results = await runAnalysisTasks(tasks, base, concurrency, progress);
     progress.setPhase("Сборка и проверка qa/test-plan.json...");
-    const assembled = assemblePlan(schema, results[0], results[1], results[2]);
+    let authPlan: PreparedAuthPlan | undefined;
+    if (authMode !== "off") {
+      const stackForAuth = normalizeStackPayload(results[0]);
+      const authBaseUrl = requiredString(stackForAuth.baseUrl, 2048) ?? "http://127.0.0.1:4173";
+      authPlan = await prepareAuthPlan(cwd, authMode, results[3], authBaseUrl);
+    }
+    const assembled = assemblePlan(schema, results[0], results[1], results[2], authPlan);
     await writeFile(planPath, `${JSON.stringify(assembled.plan, null, 2)}\n`, "utf8");
 
     let validation = await validatePlanFile(planPath);
@@ -2229,6 +2786,10 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
         steps: finalSteps,
       },
       tmpRemoved: false,
+      authMode,
+      authDetected: authPlan?.detected ?? false,
+      authGenerated: authPlan?.generatedFiles ?? [],
+      ...(authPlan?.summary !== undefined ? { authSummary: authPlan.summary } : {}),
     };
     succeeded = true;
   } finally {

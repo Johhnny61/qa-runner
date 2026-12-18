@@ -39,6 +39,7 @@ import { createUi } from "./ui.js";
 import {
   isWizardSupported,
   promptAnalyzeNextAction,
+  promptRunNextAction,
   runAnalyzeWizard,
   runWizard,
   WizardCancelledError,
@@ -95,10 +96,15 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
       С --url без плана запускает минимальный web-url smoke (goto + checkLayout).
 
       Интерактивный мастер (только в TTY):
-        qa run --wizard (или -i)  цель, устройства, ориентация, матрица, доп. опции
-        --no-interactive          не запускать мастер (CI, пайпы, тесты)
+        qa run --wizard (или -i)  пресет, цель, устройства, ориентация, матрица,
+                                  explore/headed/record-all, сводка перед запуском
+        --no-interactive          не запускать мастер и пост-меню (CI, пайпы, тесты)
         Голый qa run без qa/config.json запускает мастер сам.
         В не-TTY или при любых других флагах мастер не запускается.
+        После прогона в TTY (без --no-interactive) показывается умное меню:
+        при падениях — qa report, trace первого падения (если есть trace.zip),
+        qa prompt fix --copy, qa analyze для обновления локаторов или выход;
+        если всё PASS — qa report или выход.
 
       Пресеты:
         --preset fast               ios-phone,android-phone; portrait; matrix smoke; без explore
@@ -136,7 +142,10 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa analyze [опции]
       Автоанализ проекта через headless opencode run с изоляцией контекста:
       3 изолированные задачи в qa/.tmp/ (stack-routes.json, selectors.json,
-      flows.json), локальная сборка qa/test-plan.json по qa/schema.json,
+      flows.json), а с --auth-mode (auto | mock-session | storage-state) —
+      изолированная задача auth в qa/.tmp/auth.json (auth-guard, ключи storage/
+      cookies, auth-маршруты; без реальной БД и внешних OAuth-запросов).
+      Локальная сборка qa/test-plan.json по qa/schema.json,
       проверка qa validate и точечные исправления по тексту ошибки валидатора.
       Перед запуском проверяет opencode в PATH и ~/.opencode/bin и др.;
       если CLI не найден, в TTY спросит подтверждение установки (brew или
@@ -145,11 +154,12 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
 
       Интерактивный мастер (только в TTY):
         qa analyze --wizard (или -i)  модель, concurrency, max-fix-attempts,
+                                     тестовая авторизация (--auth-mode),
                                      режим (обычный/dry-run), --keep-tmp
         --no-interactive             не запускать мастер (CI, пайпы, тесты)
         Голый qa analyze в TTY запускает мастер сам.
         В не-TTY или при передаче флагов (--model, --concurrency,
-        --max-fix-attempts, --task-timeout-ms, --dry-run, --keep-tmp)
+        --max-fix-attempts, --task-timeout-ms, --auth-mode, --dry-run, --keep-tmp)
         мастер не запускается.
         После успешного анализа в TTY можно выполнить qa validate или
         qa run --preset fast.
@@ -159,6 +169,13 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
         --max-fix-attempts <n>      Лимит точечных исправлений (по умолчанию 2)
         --task-timeout-ms <ms>      Лимит времени одного opencode run в мс
                                     (0 или не задано — без ограничения)
+        --auth-mode <mode>          Тестовая авторизация: off (по умолчанию) |
+                                    auto | mock-session | storage-state.
+                                    auto ищет auth-guard/маршруты и выбирает mock-session
+                                    (mockRoutes + synthetic seed localStorage/sessionStorage/
+                                    cookies) или storage-state (Playwright storageState
+                                    qa/.auth/storage-state.json с проверкой схемы);
+                                    сгенерированные файлы добавляются в .gitignore.
         --keep-tmp                  Не удалять qa/.tmp/ после завершения
         --dry-run                   Показать план задач без вызовов opencode и записи файлов
         --install-opencode          Установить opencode, если он не найден (brew или
@@ -190,6 +207,9 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa analyze --dry-run
   qa analyze --wizard
   qa analyze --no-interactive --model opencode/deepseek-v4.1-flash-free --concurrency 2
+  qa analyze --no-interactive --auth-mode auto
+  qa analyze --no-interactive --auth-mode mock-session
+  qa analyze --no-interactive --auth-mode storage-state
   qa analyze --install-opencode
   qa analyze --task-timeout-ms 300000
   qa prompt update
@@ -208,11 +228,27 @@ const RUN_USAGE = `qa run — запуск QA-плана
   qa run --no-interactive [опции]
 
 Интерактивный мастер (только TTY):
-  --wizard, -i       Цель, устройства, ориентация, матрица, explore/headed/record-all.
-                     Можно сохранить выбранные дефолты в qa/config.json.
-  --no-interactive   Явно запретить мастер (CI, пайпы, тесты).
+  --wizard, -i       Пресет (fast/full/вручную), цель, устройства, ориентация,
+                     матрица, explore/headed/record-all, краткая сводка перед
+                     запуском и опция сохранить дефолты в qa/config.json.
+  --no-interactive   Явно запретить мастер и пост-меню (CI, пайпы, тесты).
   Голый qa run без qa/config.json запускает мастер сам.
   В не-TTY или при передаче других флагов мастер не запускается.
+
+Пост-меню после прогона (только в TTY и без --no-interactive):
+  При падениях:   qa report, открыть trace первого падения (если есть trace.zip),
+                  qa analyze --auth-mode auto при падении на auth-экране
+                  (подготовить тестовую авторизацию), qa prompt fix --copy
+                  (скопировать и показать), qa analyze для обновления локаторов
+                  или выход.
+  Если всё PASS:  qa report или выход.
+  В не-TTY и с --no-interactive печатаются только обычные подсказки.
+
+Тестовая авторизация из плана:
+  qa run применяет target.storageStatePath / target.auth.storageStatePath
+  (проверяет JSON-схему Playwright storageState) и target.auth.seed /
+  target.auth.mockRoutes (mockRoutes + synthetic seed localStorage,
+  sessionStorage, cookies) — без реальной БД и внешних OAuth-запросов.
 
 Основные опции:
   --plan <path>              Путь к плану (по умолчанию qa/test-plan.json)
@@ -238,12 +274,13 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
   qa analyze --no-interactive [опции]
 
 Интерактивный мастер (только TTY):
-  --wizard, -i                Модель, concurrency, max-fix-attempts, режим
-                              (обычный/dry-run) и --keep-tmp.
+  --wizard, -i                Модель, concurrency, max-fix-attempts, тестовая
+                              авторизация (--auth-mode), режим (обычный/dry-run)
+                              и --keep-tmp.
   --no-interactive            Явно запретить мастер (CI, пайпы, тесты).
   Голый qa analyze в TTY запускает мастер сам.
   В не-TTY или при передаче флагов (--model, --concurrency, --max-fix-attempts,
-  --task-timeout-ms, --dry-run, --keep-tmp) мастер не запускается.
+  --task-timeout-ms, --auth-mode, --dry-run, --keep-tmp) мастер не запускается.
   Список моделей берётся из opencode models (таймаут до 5 сек); если он
   недоступен или пуст — используется модель по умолчанию и ручной ввод.
   После успешного анализа в TTY можно сразу выбрать: выйти, qa validate
@@ -258,6 +295,19 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
   --task-timeout-ms <ms>      Лимит времени на один вызов opencode run в мс
                               (0 или не задано — без ограничения; по умолчанию
                               воркер работает до завершения или ошибки)
+  --auth-mode <mode>          Тестовая авторизация для E2E-прогонов:
+                                off           выключено (по умолчанию)
+                                auto          найти auth-guard/маршруты и выбрать
+                                              mock-session или storage-state
+                                mock-session  mockRoutes + synthetic seed
+                                              (localStorage/sessionStorage/cookies)
+                                storage-state Playwright storageState в
+                                              qa/.auth/storage-state.json
+                              Добавляет изолированную задачу auth в qa/.tmp/auth.json:
+                              поиск auth-guard, ключей storage/cookies и auth-маршрутов
+                              в коде проекта, без реальной БД и внешних OAuth-запросов.
+                              Реальные токены/секреты не используются — только
+                              синтетические placeholder-значения qa-mock-*.
   --keep-tmp                  Не удалять qa/.tmp/ после завершения
   --dry-run                   Показать задачи и пути без вызовов opencode и записи
   --install-opencode          Если opencode не найден — установить через brew
@@ -283,9 +333,15 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
   stack-routes.json           package.json, vite.config, маршруты, API
   selectors.json              существующие data-testid, роли, недостающие testId
   flows.json                  короткие flows по ключевым экранам (локаторы из qa/schema.json)
+  auth.json                   только с --auth-mode: auth-guard, ключи storage/cookies,
+                              auth-маршруты и mockRoutes/seed для тестовой авторизации
 
 Результат: qa/test-plan.json, проверенный qa validate; при ошибке — не более
 --max-fix-attempts вызовов opencode run только с текстом ошибки валидатора.
+При тестовой авторизации план получает target.mockRoutes/target.auth.seed
+(mock-session) или target.storageStatePath/target.auth.storageStatePath
+(storage-state, с проверкой JSON-схемы); сгенерированные файлы сессии
+кладутся в qa/.auth/ и добавляются в .gitignore.
 В конце печатается краткий итог и список недостающих data-testid.
 
 Коды выхода: 0 — успех, 1 — ошибка выполнения/opencode, 2 — ошибка аргументов или конфигурации.`;
@@ -580,6 +636,49 @@ function tryOpenInBrowser(filePath: string): Promise<boolean> {
   });
 }
 
+/** Best-effort trace viewer launch; resolves false if the command cannot be started. */
+function openTraceInViewer(traceFile: string, traceRel: string): Promise<boolean> {
+  console.log(`Trace: ${traceRel}`);
+  console.log(`Команда: npx playwright show-trace ${traceRel}`);
+  return new Promise<boolean>((resolvePromise) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolvePromise(ok);
+    };
+    timer = setTimeout(() => finish(true), 1500);
+    try {
+      const child = spawn(
+        process.platform === "win32" ? "npx.cmd" : "npx",
+        ["playwright", "show-trace", traceFile],
+        {
+          stdio: "ignore",
+          detached: process.platform !== "win32",
+        },
+      );
+      child.once("error", () => finish(false));
+      child.once("spawn", () => {
+        try {
+          child.unref();
+        } catch {
+          // Child may already be gone.
+        }
+        finish(true);
+      });
+    } catch {
+      finish(false);
+    }
+  }).then((ok) => {
+    if (!ok) {
+      console.log("Не удалось открыть trace viewer. Запустите команду выше вручную.");
+    }
+    return ok;
+  });
+}
+
 async function reportCommand(args: readonly string[]): Promise<number> {
   let rootDir: string | undefined;
   let pathArg: string | undefined;
@@ -700,6 +799,67 @@ function parseIntegerFlag(flag: string, value: string, min: number): number {
 }
 
 type MutableOverrides = { -readonly [K in keyof RunOverrides]: RunOverrides[K] };
+
+const AUTH_FAILURE_PATTERN =
+  /\b(?:login|log-in|signin|sign-in|auth|oauth|sso|unauthorized|unauthenticated|forbidden|access denied|login required|auth guard|session expired)\b|\b(?:401|403)\b|авторизац|логин|требуется вход/i;
+
+function isAuthFailureSummary(summary: {
+  readonly cases: readonly unknown[];
+  readonly report?: { readonly runs?: readonly unknown[] } | undefined;
+}): boolean {
+  const failedCases = summary.cases.filter(
+    (entry) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      (entry as { status?: unknown }).status === "failed",
+  );
+  if (failedCases.length === 0) return false;
+  const chunks: string[] = [];
+  for (const entry of failedCases) {
+    const record = entry as Record<string, unknown>;
+    for (const key of ["error", "reason", "label", "flowId"]) {
+      const value = record[key];
+      if (typeof value === "string") chunks.push(value);
+    }
+    if (Array.isArray(record.steps)) {
+      for (const step of record.steps) {
+        if (typeof step === "string") {
+          chunks.push(step);
+        } else if (step && typeof step === "object") {
+          const stepRecord = step as Record<string, unknown>;
+          for (const key of ["action", "error", "message", "url", "target", "name"]) {
+            const value = stepRecord[key];
+            if (typeof value === "string") chunks.push(value);
+            else if (value && typeof value === "object") {
+              try {
+                chunks.push(JSON.stringify(value));
+              } catch {
+                // Ignore non-serializable metadata.
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const run of summary.report?.runs ?? []) {
+    if (!run || typeof run !== "object") continue;
+    const record = run as Record<string, unknown>;
+    if (record.status !== "failed") continue;
+    for (const key of ["error", "reason", "flowId", "url", "steps", "diagnostics"]) {
+      const value = record[key];
+      if (typeof value === "string") chunks.push(value);
+      else if (value !== undefined) {
+        try {
+          chunks.push(JSON.stringify(value));
+        } catch {
+          // Ignore non-serializable metadata.
+        }
+      }
+    }
+  }
+  return AUTH_FAILURE_PATTERN.test(chunks.join("\n"));
+}
 
 function printRunStartHint(): void {
   console.error("Config error: план не найден (ожидался qa/test-plan.json или test-plan.json).");
@@ -842,8 +1002,14 @@ async function runCommand(args: readonly string[]): Promise<number> {
       }
     } else {
       try {
-        const wizard = await runWizard({ cwd, ...(config ? { config } : {}) });
+        const wizard = await runWizard({
+          cwd,
+          ...(config ? { config } : {}),
+          ...(presetName ? { preset: presetName } : {}),
+        });
         config = wizard.config;
+        // The wizard already applied the selected preset and any manual changes.
+        presetName = undefined;
         if (wizard.save) {
           const savedPath = await saveProjectConfig(cwd, wizard.config);
           console.log(`Config saved: ${displayPath(savedPath)}`);
@@ -891,19 +1057,19 @@ async function runCommand(args: readonly string[]): Promise<number> {
   for (const item of summary.cases) {
     if (item.status === "passed") {
       console.log(
-        `${outUi.badge("PASS", "pass")} ${item.label}${item.video ? ` video=${item.video}` : ""}`,
+        `${outUi.statusBadge("passed")} ${item.label}${item.video ? ` video=${item.video}` : ""}`,
       );
     } else if (item.status === "SKIPPED") {
       console.log(
-        `${outUi.badge("SKIPPED", "skip")} ${item.label}: ${item.reason ?? "skipped"}`,
+        `${outUi.statusBadge("skipped")} ${item.label}: ${item.reason ?? "skipped"}`,
       );
     } else if (item.status === "NOT_CONFIGURED") {
       console.log(
-        `${outUi.badge("NOT_CONFIGURED", "skip")} ${item.label}: ${item.reason ?? "data state not described in test-plan.json"}`,
+        `${outUi.statusBadge("not_configured")} ${item.label}: ${item.reason ?? "data state not described in test-plan.json"}`,
       );
     } else {
       console.log(
-        `${outUi.badge("FAIL", "fail")} ${item.label}: ${item.error ?? "unknown error"}`,
+        `${outUi.statusBadge("failed")} ${item.label}: ${item.error ?? "unknown error"}`,
       );
     }
   }
@@ -929,28 +1095,76 @@ async function runCommand(args: readonly string[]): Promise<number> {
     console.log(`Report JSON: ${joinRelativePath(artifactRootRel, "latest", "report.json")}`);
   }
 
-  console.log(outUi.heading("Подсказки:"));
-  console.log(`  1. Открыть отчёт: qa report (${reportHtmlRel})`);
-  if (summary.failed > 0) {
-    const failedRun = summary.report?.runs.find((run) => run.status === "failed");
-    let traceCommand = failedRun?.artifacts.traceCommand;
-    if (!traceCommand && failedRun?.artifacts.trace) {
-      traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, failedRun.artifacts.trace)}`;
+  const interactivePostMenu = tty && !noInteractive;
+  if (!interactivePostMenu) {
+    console.log(outUi.heading("Подсказки:"));
+    console.log(`  1. Открыть отчёт: qa report (${reportHtmlRel})`);
+    if (summary.failed > 0) {
+      const failedRun = summary.report?.runs.find((run) => run.status === "failed");
+      let traceCommand = failedRun?.artifacts.traceCommand;
+      if (!traceCommand && failedRun?.artifacts.trace) {
+        traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, failedRun.artifacts.trace)}`;
+      }
+      if (!traceCommand) {
+        const failedCase = summary.cases.find((item) => item.status === "failed" && item.failureDir);
+        if (failedCase?.failureDir) {
+          traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, failedCase.failureDir, "trace.zip")}`;
+        }
+      }
+      if (!traceCommand) {
+        traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, "latest", "trace.zip")}`;
+      }
+      console.log(`  2. Trace первого падения: ${traceCommand}`);
+      console.log("  3. Разобрать падения с ИИ: qa prompt fix --copy");
+    } else {
+      console.log("  2. Быстрый прогон: qa run --preset fast");
+      console.log("  3. Все команды и флаги: qa --help");
     }
-    if (!traceCommand) {
-      const failedCase = summary.cases.find((item) => item.status === "failed" && item.failureDir);
-      if (failedCase?.failureDir) {
-        traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, failedCase.failureDir, "trace.zip")}`;
+  } else {
+    const traceCandidates: string[] = [];
+    const addTraceCandidate = (rel: string): void => {
+      if (rel && !traceCandidates.includes(rel)) traceCandidates.push(rel);
+    };
+    const failedRun = summary.report?.runs.find((run) => run.status === "failed");
+    if (failedRun?.artifacts.trace) {
+      addTraceCandidate(joinRelativePath(artifactRootRel, failedRun.artifacts.trace));
+    }
+    const failedCase = summary.cases.find((item) => item.status === "failed" && item.failureDir);
+    if (failedCase?.failureDir) {
+      addTraceCandidate(joinRelativePath(artifactRootRel, failedCase.failureDir, "trace.zip"));
+    }
+    for (const run of summary.report?.runs ?? []) {
+      if (run.status === "failed" && run.artifacts.trace) {
+        addTraceCandidate(joinRelativePath(artifactRootRel, run.artifacts.trace));
       }
     }
-    if (!traceCommand) {
-      traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, "latest", "trace.zip")}`;
+    for (const item of summary.cases) {
+      if (item.status === "failed" && item.failureDir) {
+        addTraceCandidate(joinRelativePath(artifactRootRel, item.failureDir, "trace.zip"));
+      }
     }
-    console.log(`  2. Trace первого падения: ${traceCommand}`);
-    console.log("  3. Разобрать падения с ИИ: qa prompt fix --copy");
-  } else {
-    console.log("  2. Быстрый прогон: qa run --preset fast");
-    console.log("  3. Все команды и флаги: qa --help");
+    const traceRel = traceCandidates.find((rel) => existsSync(resolve(cwd, rel)));
+    const hasAuthFailure = summary.failed > 0 && isAuthFailureSummary(summary);
+    try {
+      const action = await promptRunNextAction({
+        hasFailures: summary.failed > 0,
+        hasTrace: traceRel !== undefined,
+        hasAuthFailure,
+      });
+      if (action === "report") {
+        await reportCommand([]);
+      } else if (action === "trace" && traceRel !== undefined) {
+        await openTraceInViewer(resolve(cwd, traceRel), traceRel);
+      } else if (action === "prompt-fix") {
+        await promptCommand(["--copy"]);
+      } else if (action === "analyze-auth") {
+        await analyzeCommand(["--wizard", "--auth-mode", "auto"]);
+      } else if (action === "analyze") {
+        await analyzeCommand(["--wizard"]);
+      }
+    } catch (error) {
+      if (!(error instanceof WizardCancelledError)) throw error;
+    }
   }
   return summary.exitCode;
 }
@@ -1064,6 +1278,9 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
     console.log(
       `  Timeout на шаг: ${result.timeoutMs > 0 ? `${result.timeoutMs} мс` : "без ограничения"}`,
     );
+    if ((result.authMode ?? "off") !== "off") {
+      console.log(`  Авторизация: auth-mode=${result.authMode} (задача auth -> qa/.tmp/auth.json)`);
+    }
     console.log(`  Временная папка: ${result.tmpDirRel}/${result.keepTmp ? " (будет сохранена)" : ""}`);
     console.log(`  План: ${result.planPathRel}`);
     console.log("  Задачи:");
@@ -1082,6 +1299,9 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
       `проверок qa validate: ${result.validationAttempts}`,
   );
   console.log(`OpenCode: ${formatOpencodeSummary(opencodeStatus)}`);
+  if ((result.authMode ?? "off") !== "off") {
+    console.log(`Авторизация: ${result.authSummary ?? `режим=${result.authMode}`}`);
+  }
   console.log(
     `Найдено: маршрутов ${result.stats.routes}, API ${result.stats.api}, ` +
       `data-testid ${result.stats.testIds}, flows ${result.flows}`,

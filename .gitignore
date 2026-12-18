@@ -2,5 +2,9 @@ node_modules/
 dist/
 .runs/
 qa/.runs/
+qa/.tmp/
+qa/.auth/
+qa/.auth-state.json
+qa/auth-state.json
 *.tsbuildinfo
 .DS_Store

@@ -94,15 +94,18 @@ qa run --preset fast
 
 ### Интерактивный мастер
 
-В TTY голый `qa run` без `qa/config.json` сам запускает мастер. Явно: `qa run --wizard` или `qa run -i`. Мастер спрашивает цель (`vite-pwa` с `baseUrl` и `serverCommand` или `web-url` с URL), устройства (мультивыбор, можно `all`), ориентацию, матрицу и дополнительные опции `explore`, `headed`, `record-all`, затем предлагает сохранить дефолты в `qa/config.json` (`test-plan.json` не меняется). Управление: стрелки вверх/вниз, пробел — чекбоксы, Enter — подтвердить, Esc или Ctrl+C — отмена с кодом `2`. В не-TTY (CI, пайпы, тесты) и при передаче других флагов мастер не запускается; `--no-interactive` запрещает его явно. Сохранённые `matrix`, `explore`, `headed`, `recordAll` подхватываются как дефолты, но явные флаги и `--preset` по-прежнему сильнее.
+В TTY голый `qa run` без `qa/config.json` сам запускает мастер. Явно: `qa run --wizard` или `qa run -i`. Мастер предлагает пресет (`fast`, `full` или «вручную»), затем цель (`vite-pwa` с `baseUrl` и `serverCommand` или `web-url` с URL), устройства (мультивыбор, можно `all`), ориентацию, матрицу и дополнительные опции `explore`, `headed`, `record-all`. Пресет заполняет устройства, ориентацию, матрицу и `explore` как начальные значения, но их можно изменить; перед запуском печатается краткая сводка выбранных параметров. Затем мастер предлагает сохранить дефолты в `qa/config.json` (`test-plan.json` не меняется). Управление: стрелки или `j`/`k`, цифры — быстрый выбор пункта; пробел — чекбоксы; Enter — подтвердить; Esc или Ctrl+C — отмена с кодом `2`. В не-TTY (CI, пайпы, тесты) и при передаче других флагов мастер не запускается; `--no-interactive` запрещает его явно. Сохранённые `matrix`, `explore`, `headed`, `recordAll` подхватываются как дефолты, но явные флаги и `--preset` по-прежнему сильнее.
+
+После завершения `qa run` в TTY (без `--no-interactive`) показывается интерактивное пост-меню. При падениях можно открыть `qa report`, открыть trace первого падения (пункт появляется, только если найден `trace.zip`), скопировать и показать `qa prompt fix --copy`, запустить `qa analyze` для обновления локаторов и плана или выйти; если падение похоже на auth-экран (редирект/сообщение про login, auth, 401/403, «требуется вход»), появляется отдельный пункт `qa analyze --auth-mode auto — подготовить тестовую авторизацию и обновить план` (открывает мастер анализа с выбранным режимом `auto`). Код выхода прогона сохраняется (`1` при падениях). Если всё PASS — открыть отчёт или выйти (`0`). В не-TTY и с `--no-interactive` пост-меню не показывается, печатаются обычные подсказки.
 
 ### Интерактивный мастер qa analyze
 
-В TTY голый `qa analyze` без флагов сам запускает мастер; явно — `qa analyze --wizard` или `qa analyze -i`. В не-TTY, при передаче флагов (`--model`, `--concurrency`, `--max-fix-attempts`, `--dry-run`, `--keep-tmp`) или с `--no-interactive` мастер не запускается. Шаги мастера:
+В TTY голый `qa analyze` без флагов сам запускает мастер; явно — `qa analyze --wizard` или `qa analyze -i`. В не-TTY, при передаче флагов (`--model`, `--concurrency`, `--max-fix-attempts`, `--auth-mode`, `--dry-run`, `--keep-tmp`) или с `--no-interactive` мастер не запускается. Шаги мастера:
 
 - модель: компактный прокручиваемый список из `opencode models` (короткий таймаут до 5 секунд); `opencode/deepseek-v4.1-flash-free` всегда первый и выбран по умолчанию; при ошибке или пустом выводе остаются модель по умолчанию и ручной ввод `<provider/model>`;
 - `--concurrency`: `1`, `2` (по умолчанию) или `4`;
 - `--max-fix-attempts`: `0`, `1`, `2` (по умолчанию) или `3`;
+- тестовая авторизация `--auth-mode`: `off` (по умолчанию), `auto`, `mock-session` или `storage-state`;
 - режим: обычный анализ или `--dry-run` (план задач без вызовов opencode и записи файлов);
 - `--keep-tmp`: да/нет.
 
@@ -120,6 +123,17 @@ qa run --preset fast
 - отдельная проверка без анализа: `qa doctor [--install-opencode] [--no-interactive]` — проверяет `opencode`, версию и при необходимости устанавливает его по тем же правилам. `--dry-run` не требует наличия `opencode` и показывает статус `OpenCode: found|missing` в сводке.
 
 Во время анализа в TTY показывается спиннер «Идёт анализ...» с активными задачами и прошедшим временем; в не-TTY выводятся редкие строки прогресса без спама. При ошибке показываются код выхода или сигнал и путь к логу в `qa/.tmp/` (логи сохраняются для разбора).
+
+### Тестовая авторизация для E2E (`--auth-mode`)
+
+Для приложений с логином/защищёнными экранами `qa analyze` умеет подготовить тестовую авторизацию без реальной БД, реальных токенов и внешних OAuth/SSO-запросов:
+
+- `--auth-mode off` — выключено (по умолчанию), задача `auth` не добавляется, поведение прежнее;
+- `--auth-mode auto` — найти auth-guard/защищённые маршруты и выбрать `mock-session` (или `storage-state`, если воркер так рекомендует);
+- `--auth-mode mock-session` — добавить в план `target.mockRoutes` и `target.auth.seed` (`localStorage`, `sessionStorage`, cookies) с синтетическими значениями `qa-mock-*`; `qa run` применит их к контексту браузера до загрузки страницы;
+- `--auth-mode storage-state` — сгенерировать Playwright storageState в `qa/.auth/storage-state.json`, записать путь в `target.storageStatePath` и `target.auth.storageStatePath`; `qa run` проверяет файл по JSON-схеме Playwright (`cookies` + `origins[].localStorage`) перед запуском и передаёт его в `storageState` контекста. Невалидный путь/JSON/схема дают код выхода `2`.
+
+При включённом режиме в `qa/.tmp/` добавляется изолированная задача `auth` с результатом `qa/.tmp/auth.json`: поиск в коде проекта auth-guard/middleware, ключей `localStorage`/`sessionStorage`/cookies, cookie-имён, login/logout/auth-маршрутов и auth API. Промт задачи запрещает обращаться к реальной БД, внешним OAuth-эндпоинтам и `.env`/секретам; в плане и сгенерированных файлах используются только синтетические placeholder-значения (`qa-mock-...`). Сгенерированные файлы сессии (`qa/.auth/mock-session.json` или `qa/.auth/storage-state.json`) и временная папка добавляются в `.gitignore` автоматически. При падении `qa run` на auth-экране пост-меню предлагает запустить `qa analyze --auth-mode auto`.
 
 ### Все команды и флаги
 
@@ -140,8 +154,8 @@ qa --help
 | Флаг | Описание |
 | --- | --- |
 | `--plan <path>` | Путь к плану (альтернатива позиционному аргументу) |
-| `--wizard`, `-i` | Интерактивный мастер в TTY (цель, устройства, ориентация, матрица, доп. опции) |
-| `--no-interactive` | Явно запретить мастер (CI, пайпы, тесты) |
+| `--wizard`, `-i` | Интерактивный мастер в TTY (пресет, цель, устройства, ориентация, матрица, доп. опции, сводка перед запуском) |
+| `--no-interactive` | Явно запретить мастер и пост-меню после прогона (CI, пайпы, тесты) |
 | `--preset <fast\|full>` | Готовый профиль запуска |
 | `--target <type>` | `vite-pwa`, `web-url`, `ios-native`, `android-native`, `desktop-app` |
 | `--url <url>` | Живой URL, включает `web-url` и убирает `serverCommand` |
@@ -168,12 +182,13 @@ qa --help
 
 | Флаг | Описание |
 | --- | --- |
-| `--wizard`, `-i` | Интерактивный мастер в TTY (модель, concurrency, max-fix-attempts, режим, keep-tmp) |
+| `--wizard`, `-i` | Интерактивный мастер в TTY (модель, concurrency, max-fix-attempts, тестовая авторизация, режим, keep-tmp) |
 | `--no-interactive` | Явно запретить мастер (CI, пайпы, тесты) и вопросы установки `opencode` |
 | `--model <provider/model>` | Модель для `opencode run` (по умолчанию `opencode/deepseek-v4.1-flash-free`) |
 | `--concurrency <n>` | Число параллельных воркеров (по умолчанию 2) |
 | `--max-fix-attempts <n>` | Максимум точечных исправлений по ошибке `qa validate` (по умолчанию 2) |
 | `--task-timeout-ms <ms>` | Необязательный лимит времени одного вызова `opencode run` в миллисекундах; `0` или отсутствие флага — без ограничения (по умолчанию) |
+| `--auth-mode <mode>` | Тестовая авторизация: `off` (по умолчанию), `auto`, `mock-session`, `storage-state`. Добавляет задачу `auth` в `qa/.tmp/auth.json`, поля `target.mockRoutes`/`target.auth.seed` или `target.storageStatePath` (с проверкой схемы) и файлы сессии в `qa/.auth/` (игнорируются `.gitignore`); без реальной БД и OAuth |
 | `--keep-tmp` | Не удалять `qa/.tmp/` после завершения |
 | `--dry-run` | Показать задачи и пути без вызовов opencode и записи файлов (наличие `opencode` не требуется) |
 | `--install-opencode` | Если `opencode` не найден — установить через `brew` или официальный скрипт без вопроса (для CI/скриптов; в TTY без флага команда сама спросит подтверждение) |
@@ -200,9 +215,12 @@ qa analyze --no-interactive --dry-run
 qa analyze --install-opencode
 qa analyze --model opencode/deepseek-v4.1-flash-free --concurrency 2 --max-fix-attempts 2
 qa analyze --task-timeout-ms 300000
+qa analyze --no-interactive --auth-mode auto
+qa analyze --no-interactive --auth-mode mock-session
+qa analyze --no-interactive --auth-mode storage-state
 ```
 
-В конце каждого `qa run` печатаются три короткие подсказки: путь и команда `qa report`; при падениях — точная команда `npx playwright show-trace` для первого `trace.zip` и команда `qa prompt fix --copy`; без падений — быстрый повтор и ссылка на `qa --help`.
+В конце каждого `qa run` в не-TTY или с `--no-interactive` печатаются три короткие подсказки: путь и команда `qa report`; при падениях — точная команда `npx playwright show-trace` для первого `trace.zip` и команда `qa prompt fix --copy`; без падений — быстрый повтор и ссылка на `qa --help`. В TTY без `--no-interactive` вместо них показывается интерактивное пост-меню: `qa report`, trace первого падения (если есть `trace.zip`), при падении на auth-экране — `qa analyze --auth-mode auto` для подготовки тестовой авторизации, `qa prompt fix --copy`, `qa analyze` или выход; при PASS — `qa report` или выход.
 
 ## 4. Как устроен qa/config.json
 
@@ -322,7 +340,9 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 | Воркер `qa analyze` долго не завершается | По умолчанию таймаута нет; ограничьте один вызов явно: `qa analyze --task-timeout-ms 300000`, а при ошибке смотрите лог из сообщения в `qa/.tmp/` |
 | `qa analyze` пишет, что `opencode CLI не найден`, и выходит с кодом 2 | Выполните `qa doctor --install-opencode` (или `qa analyze --install-opencode`), либо установите вручную: `brew install anomalyco/tap/opencode-v2` или `curl -fsSL https://opencode.ai/v2/install | bash`; затем перезапустите команду. В TTY можно запустить без флага — команда спросит подтверждение. Если бинарник лежит в нестандартном месте, задайте `QA_OPENCODE_BIN=/путь/к/opencode` |
 | `qa analyze --no-interactive` не устанавливает `opencode` сам | Это ожидаемо: без `--install-opencode` в не-TTY/`--no-interactive` команда не задаёт вопросов и не ставит ПО. Добавьте `--install-opencode` или установите вручную |
-| В терминале `qa run` задаёт вопросы мастера | Это интерактивный режим для голого `qa run` без `qa/config.json`; для скриптов добавьте `--no-interactive` или любые флаги (`--preset fast`) |
+| В терминале `qa run` задаёт вопросы мастера или показывает пост-меню | Это интерактивный режим в TTY (голый `qa run` без `qa/config.json` запускает мастер; после прогона показывается пост-меню); для скриптов добавьте `--no-interactive` или любые флаги (`--preset fast`) |
+| `qa run` падает на экране логина/авторизации или возвращает `401`/`403` | Подготовьте тестовую авторизацию: `qa analyze --no-interactive --auth-mode auto` (или `mock-session`/`storage-state`; в TTY можно через мастер). План получит `mockRoutes`/`seed` или `storageStatePath`, а сгенерированные файлы `qa/.auth/` будут добавлены в `.gitignore`. Реальные токены/БД не используются |
+| `qa run` пишет `Invalid storageState schema` или `cannot read storageStatePath` (код 2) | Проверьте, что `target.storageStatePath` — относительный путь внутри проекта, файл существует и содержит валидный Playwright storageState (`{"cookies": [...], "origins": [...]}`); пересоздайте его через `qa analyze --auth-mode storage-state` |
 | `Executable doesn't exist ... playwright` | Установите браузеры: `npx playwright install chromium webkit` |
 | Все кейсы `not_configured` | Опишите состояния `empty/edge/loading/error` через `mockRoutes` или `setStorage` в плане |
 | В отчёте много `blockedExternal` и приложение не работает | Добавьте действительно нужный хост в `target.allowHosts` или замокайте запрос через `mockRoutes` |

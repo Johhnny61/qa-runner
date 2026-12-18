@@ -24,6 +24,18 @@ export interface DriverCapabilities {
   readonly supportsNativeUi: boolean;
 }
 
+export interface AuthCookieInit {
+  readonly name: string;
+  readonly value: string;
+  readonly url?: string | undefined;
+  readonly domain?: string | undefined;
+  readonly path?: string | undefined;
+  readonly expires?: number | undefined;
+  readonly httpOnly?: boolean | undefined;
+  readonly secure?: boolean | undefined;
+  readonly sameSite?: "Strict" | "Lax" | "None" | undefined;
+}
+
 export interface DriverLaunchOptions {
   readonly baseUrl: string;
   readonly deviceClass: DeviceClass;
@@ -42,6 +54,12 @@ export interface DriverLaunchOptions {
   readonly offline?: boolean;
   /** localStorage entries injected before page scripts run (data state setup). */
   readonly storageInit?: Readonly<Record<string, string>>;
+  /** sessionStorage entries injected before page scripts run (test auth seed). */
+  readonly sessionStorageInit?: Readonly<Record<string, string>>;
+  /** Cookies added to the browser context before navigation (test auth seed). */
+  readonly cookiesInit?: readonly AuthCookieInit[];
+  /** Path to a validated Playwright storageState JSON file. */
+  readonly storageStatePath?: string;
 }
 
 export interface WaitForOptions {

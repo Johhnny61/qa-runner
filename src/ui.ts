@@ -33,6 +33,7 @@ export interface Ui {
   cyan(text: string): string;
   gray(text: string): string;
   heading(text: string): string;
+  title(text: string, subtitle?: string): string;
   badge(text: string, tone: BadgeTone): string;
   statusBadge(status: string, label?: string): string;
   separator(width?: number, label?: string): string;
@@ -126,6 +127,9 @@ export function createUi(stream: UiStream = process.stdout): Ui {
   const magenta = paint("35", "39");
   const cyan = paint("36", "39");
   const gray = paint("90", "39");
+  const heading = paint("1;36", "0");
+  const title = (text: string, subtitle?: string): string =>
+    subtitle !== undefined && subtitle !== "" ? `${heading(text)} ${dim(subtitle)}` : heading(text);
 
   const badge = (text: string, tone: BadgeTone): string => {
     if (!isColorEnabled(stream)) return text;
@@ -162,7 +166,8 @@ export function createUi(stream: UiStream = process.stdout): Ui {
     magenta,
     cyan,
     gray,
-    heading: bold,
+    heading,
+    title,
     badge,
     statusBadge,
     separator,

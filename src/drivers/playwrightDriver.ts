@@ -205,8 +205,34 @@ export class PlaywrightDriver extends DeviceDriver {
       if (profile.screen) contextOptions.screen = { ...profile.screen };
       if (options.locale) contextOptions.locale = options.locale;
       if (options.timezone) contextOptions.timezoneId = options.timezone;
+      if (options.storageStatePath) contextOptions.storageState = options.storageStatePath;
 
       this.context = await this.browser.newContext(contextOptions);
+      if (options.cookiesInit && options.cookiesInit.length > 0) {
+        await this.context.addCookies(
+          options.cookiesInit.map((cookie) => {
+            const clean: {
+              name: string;
+              value: string;
+              url?: string;
+              domain?: string;
+              path?: string;
+              expires?: number;
+              httpOnly?: boolean;
+              secure?: boolean;
+              sameSite?: "Strict" | "Lax" | "None";
+            } = { name: cookie.name, value: cookie.value };
+            if (cookie.url !== undefined) clean.url = cookie.url;
+            if (cookie.domain !== undefined) clean.domain = cookie.domain;
+            if (cookie.path !== undefined) clean.path = cookie.path;
+            if (cookie.expires !== undefined) clean.expires = cookie.expires;
+            if (cookie.httpOnly !== undefined) clean.httpOnly = cookie.httpOnly;
+            if (cookie.secure !== undefined) clean.secure = cookie.secure;
+            if (cookie.sameSite !== undefined) clean.sameSite = cookie.sameSite;
+            return clean;
+          }),
+        );
+      }
       const storageEntries = options.storageInit ? Object.entries(options.storageInit) : [];
       if (storageEntries.length > 0) {
         await this.context.addInitScript((entries: Array<[string, string]>) => {
@@ -216,6 +242,16 @@ export class PlaywrightDriver extends DeviceDriver {
             // Storage may be unavailable for opaque origins.
           }
         }, storageEntries);
+      }
+      const sessionEntries = options.sessionStorageInit ? Object.entries(options.sessionStorageInit) : [];
+      if (sessionEntries.length > 0) {
+        await this.context.addInitScript((entries: Array<[string, string]>) => {
+          try {
+            for (const [key, value] of entries) sessionStorage.setItem(key, value);
+          } catch {
+            // Storage may be unavailable for opaque origins.
+          }
+        }, sessionEntries);
       }
       this.page = await this.context.newPage();
       this.page.setDefaultTimeout(15_000);

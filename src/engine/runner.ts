@@ -1,15 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import {
   DATA_STATES,
   ORIENTATIONS,
+  PlaywrightStorageStateSchema,
   TARGET_TYPES,
   TestPlanSchema,
+  type AuthCookie,
   type ColorScheme,
   type CpuThrottle,
   type DataState,
   type DeviceClass,
+  type MockRoute,
   type NetworkProfile,
   type Orientation,
   type ReducedMotion,
@@ -422,6 +425,88 @@ function legacyCombinations(plan: TestPlan, profiles: readonly DeviceProfile[]):
  * Orchestrates target lifecycle, devices/aliases, flows, matrix combinations (module-matrix),
  * Playwright driver runs, optional BFS explorer (module-explorer), plugin hooks and cleanup.
  */
+interface ResolvedAuthRuntime {
+  readonly mockRoutes: MockRoute[];
+  readonly storageStatePath?: string;
+  readonly storageInit?: Readonly<Record<string, string>>;
+  readonly sessionStorageInit?: Readonly<Record<string, string>>;
+  readonly cookies?: readonly AuthCookie[];
+}
+
+function validateStorageStateData(data: unknown, label: string): void {
+  const parsed = PlaywrightStorageStateSchema.safeParse(data);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .slice(0, 5)
+      .map((issue) => `${issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)"}: ${issue.message}`)
+      .join("; ");
+    throw new RunnerConfigError(`Invalid storageState schema in ${label}: ${details}`);
+  }
+}
+
+async function resolvePlanAuth(cwd: string, plan: TestPlan): Promise<ResolvedAuthRuntime> {
+  const auth = plan.target.auth;
+  const rawStoragePath = plan.target.storageStatePath ?? auth?.storageStatePath;
+  let storageStatePath: string | undefined;
+  if (rawStoragePath !== undefined) {
+    if (isAbsolute(rawStoragePath)) {
+      throw new RunnerConfigError(`storageStatePath must be a relative project path: ${rawStoragePath}`);
+    }
+    const candidate = resolve(cwd, rawStoragePath);
+    const rel = relative(cwd, candidate);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+      throw new RunnerConfigError(`storageStatePath escapes the project directory: ${rawStoragePath}`);
+    }
+    let raw: string;
+    try {
+      raw = await readFile(candidate, "utf8");
+    } catch (error) {
+      throw new RunnerConfigError(`cannot read storageStatePath ${rawStoragePath}: ${errorMessage(error)}`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new RunnerConfigError(`invalid JSON in storageStatePath ${rawStoragePath}: ${errorMessage(error)}`);
+    }
+    validateStorageStateData(parsed, rawStoragePath);
+    storageStatePath = candidate;
+  }
+  return {
+    mockRoutes: [...(auth?.mockRoutes ?? [])],
+    ...(storageStatePath !== undefined ? { storageStatePath } : {}),
+    ...(auth?.seed?.localStorage !== undefined ? { storageInit: auth.seed.localStorage } : {}),
+    ...(auth?.seed?.sessionStorage !== undefined ? { sessionStorageInit: auth.seed.sessionStorage } : {}),
+    ...(auth?.seed?.cookies !== undefined ? { cookies: auth.seed.cookies } : {}),
+  };
+}
+
+function resolveAuthCookies(
+  cookies: readonly AuthCookie[] | undefined,
+  baseUrl: string,
+): AuthCookie[] | undefined {
+  if (!cookies || cookies.length === 0) return undefined;
+  let origin: string | undefined;
+  try {
+    origin = new URL(baseUrl).origin;
+  } catch {
+    origin = undefined;
+  }
+  return cookies.map((cookie) => {
+    if (cookie.url !== undefined || cookie.domain !== undefined) return cookie;
+    const base = {
+      name: cookie.name,
+      value: cookie.value,
+      ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
+      ...(cookie.httpOnly !== undefined ? { httpOnly: cookie.httpOnly } : {}),
+      ...(cookie.secure !== undefined ? { secure: cookie.secure } : {}),
+      ...(cookie.sameSite !== undefined ? { sameSite: cookie.sameSite } : {}),
+    };
+    if (origin !== undefined) return { ...base, url: origin };
+    return { ...base, domain: "localhost", path: cookie.path ?? "/" };
+  });
+}
+
 export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
@@ -434,6 +519,7 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   const validated = TestPlanSchema.safeParse(overridden);
   if (!validated.success) throw configErrorFromIssues(planPath, validated.error.issues);
   const plan = validated.data;
+  const authRuntime = await resolvePlanAuth(cwd, plan);
 
   const matrixStrategy = parseMatrixStrategy(options.matrix);
   const statesOverride = parseStatesOption(options.states);
@@ -608,7 +694,19 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
           continue;
         }
 
-        const mergedRoutes = mergeMockRoutes(plan.target.mockRoutes, combo.dataStateSetup?.mockRoutes);
+        const mergedRoutes = mergeMockRoutes(
+          [...plan.target.mockRoutes, ...authRuntime.mockRoutes],
+          combo.dataStateSetup?.mockRoutes,
+        );
+        const mergedStorageInit = {
+          ...(authRuntime.storageInit ?? {}),
+          ...(combo.dataStateSetup?.localStorage ?? {}),
+        };
+        const authCookies = resolveAuthCookies(authRuntime.cookies, prepared.baseUrl);
+        const sessionStorageInit =
+          authRuntime.sessionStorageInit && Object.keys(authRuntime.sessionStorageInit).length > 0
+            ? authRuntime.sessionStorageInit
+            : undefined;
         const driver = new PlaywrightDriver({
           runId,
           artifactStore: artifacts,
@@ -647,7 +745,12 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
             mockRoutes: mergedRoutes,
             dataState: combo.dataState,
             ...(combo.dataStateSetup?.offline ? { offline: true } : {}),
-            ...(combo.dataStateSetup?.localStorage ? { storageInit: combo.dataStateSetup.localStorage } : {}),
+            ...(Object.keys(mergedStorageInit).length > 0 ? { storageInit: mergedStorageInit } : {}),
+            ...(sessionStorageInit !== undefined ? { sessionStorageInit } : {}),
+            ...(authCookies !== undefined ? { cookiesInit: authCookies } : {}),
+            ...(authRuntime.storageStatePath !== undefined
+              ? { storageStatePath: authRuntime.storageStatePath }
+              : {}),
           });
 
           const hookMeta = driver.getHookMeta();
@@ -774,6 +877,19 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
       const exploreLocale = plan.matrix.locale?.[0];
       const exploreTimezone = plan.matrix.timezone?.[0];
       const exploreLabel = `explorer__${exploreProfile.deviceClass}__${exploreProfile.orientation}__${exploreColorScheme}__default__explore`;
+      const exploreRoutes = mergeMockRoutes(
+        [...plan.target.mockRoutes, ...authRuntime.mockRoutes],
+        undefined,
+      );
+      const exploreStorageInit =
+        authRuntime.storageInit && Object.keys(authRuntime.storageInit).length > 0
+          ? authRuntime.storageInit
+          : undefined;
+      const exploreSessionStorageInit =
+        authRuntime.sessionStorageInit && Object.keys(authRuntime.sessionStorageInit).length > 0
+          ? authRuntime.sessionStorageInit
+          : undefined;
+      const exploreCookies = resolveAuthCookies(authRuntime.cookies, prepared.baseUrl);
       const driver = new PlaywrightDriver({
         runId,
         artifactStore: artifacts,
@@ -798,11 +914,19 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
           ...(exploreLocale !== undefined ? { locale: exploreLocale } : {}),
           ...(exploreTimezone !== undefined ? { timezone: exploreTimezone } : {}),
           ...(plan.target.rootSelector !== undefined ? { rootSelector: plan.target.rootSelector } : {}),
-          mockRoutes: plan.target.mockRoutes,
+          mockRoutes: exploreRoutes,
+          ...(exploreStorageInit !== undefined ? { storageInit: exploreStorageInit } : {}),
+          ...(exploreSessionStorageInit !== undefined
+            ? { sessionStorageInit: exploreSessionStorageInit }
+            : {}),
+          ...(exploreCookies !== undefined ? { cookiesInit: exploreCookies } : {}),
+          ...(authRuntime.storageStatePath !== undefined
+            ? { storageStatePath: authRuntime.storageStatePath }
+            : {}),
         });
         const hookMeta = driver.getHookMeta();
         hookMeta.networkPolicy = networkPolicy;
-        hookMeta.mockRoutes = plan.target.mockRoutes;
+        hookMeta.mockRoutes = exploreRoutes;
         hookMeta.blockedExternal ??= [];
         hookMeta.artifacts = artifacts;
         hookMeta.baselineStore = baselineStore;

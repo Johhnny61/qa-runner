@@ -123,6 +123,72 @@ export const MockRouteSchema = z.strictObject({
 });
 export type MockRoute = z.infer<typeof MockRouteSchema>;
 
+const AuthCookieSchema = z.object({
+  name: nonEmpty.max(256),
+  value: z.string().max(16_384),
+  url: nonEmpty.max(2048).optional(),
+  domain: nonEmpty.max(253).optional(),
+  path: nonEmpty.max(2048).optional(),
+  expires: z.number().optional(),
+  httpOnly: z.boolean().optional(),
+  secure: z.boolean().optional(),
+  sameSite: z.enum(["Strict", "Lax", "None"]).optional(),
+});
+export type AuthCookie = z.infer<typeof AuthCookieSchema>;
+
+export const AuthSeedSchema = z.strictObject({
+  localStorage: z.record(z.string(), z.string()).optional(),
+  sessionStorage: z.record(z.string(), z.string()).optional(),
+  cookies: z.array(AuthCookieSchema).max(128).optional(),
+});
+export type AuthSeed = z.infer<typeof AuthSeedSchema>;
+
+export const AuthConfigSchema = z.strictObject({
+  mode: z.enum(["mock-session", "storage-state"]).optional(),
+  seed: AuthSeedSchema.optional(),
+  mockRoutes: z.array(MockRouteSchema).max(128).optional(),
+  storageStatePath: nonEmpty.max(2048).optional(),
+  authGuards: z.array(z.string().max(500)).max(64).optional(),
+  storageKeys: z.array(
+    z.object({
+      area: z.enum(["local", "session", "cookie"]),
+      key: z.string().max(512),
+    }),
+  ).max(128).optional(),
+  cookieNames: z.array(z.string().max(256)).max(64).optional(),
+  authRoutes: z.array(z.string().max(2048)).max(128).optional(),
+  protectedRoutes: z.array(z.string().max(2048)).max(128).optional(),
+  loginRoute: nonEmpty.max(2048).optional(),
+});
+export type AuthConfig = z.infer<typeof AuthConfigSchema>;
+
+export const PlaywrightStorageStateSchema = z.object({
+  cookies: z.array(
+    z.object({
+      name: nonEmpty.max(512),
+      value: z.string().max(16_384),
+      domain: nonEmpty.max(253).optional(),
+      path: nonEmpty.max(2048).optional(),
+      expires: z.number().optional(),
+      httpOnly: z.boolean().optional(),
+      secure: z.boolean().optional(),
+      sameSite: z.enum(["Strict", "Lax", "None"]).optional(),
+    }),
+  ).max(512),
+  origins: z.array(
+    z.object({
+      origin: nonEmpty.max(2048).refine((value) => /^https?:\/\//i.test(value), "Origin must be an http(s) URL"),
+      localStorage: z.array(
+        z.object({
+          name: z.string().max(512),
+          value: z.string().max(100_000),
+        }),
+      ).max(4096).optional(),
+    }),
+  ).max(256),
+});
+export type PlaywrightStorageState = z.infer<typeof PlaywrightStorageStateSchema>;
+
 export const TargetConfigSchema = z.strictObject({
   type: TargetTypeSchema,
   baseUrl: nonEmpty.max(2048),
@@ -131,6 +197,8 @@ export const TargetConfigSchema = z.strictObject({
   allowHosts: z.array(nonEmpty.max(253).regex(/^\S+$/, "Host must not contain whitespace")).max(256),
   blockExternal: z.boolean().default(true),
   mockRoutes: z.array(MockRouteSchema).max(256),
+  storageStatePath: nonEmpty.max(2048).optional(),
+  auth: AuthConfigSchema.optional(),
 });
 export type TargetConfig = z.infer<typeof TargetConfigSchema>;
 
