@@ -87,6 +87,10 @@ qa run --preset fast
 
 Приоритет настроек: явные флаги командной строки > `--preset` > `qa/config.json` > значения плана. Например, `qa run --preset fast --devices desktop --matrix pairwise` использует устройства и матрицу из флагов, а ориентацию `portrait` из пресета. Флаг `--explore` вместе с `--preset fast` включает обход (явный флаг сильнее пресета). Пресет `full` включает `module-explorer`, даже если он был перечислен в `disabledModules` конфига; явный `--disable-modules module-explorer` всё равно побеждает. Остальные `disabledModules` из конфига сохраняются.
 
+### Интерактивный мастер
+
+В TTY голый `qa run` без `qa/config.json` сам запускает мастер. Явно: `qa run --wizard` или `qa run -i`. Мастер спрашивает цель (`vite-pwa` с `baseUrl` и `serverCommand` или `web-url` с URL), устройства (мультивыбор, можно `all`), ориентацию, матрицу и дополнительные опции `explore`, `headed`, `record-all`, затем предлагает сохранить дефолты в `qa/config.json` (`test-plan.json` не меняется). Управление: стрелки вверх/вниз, пробел — чекбоксы, Enter — подтвердить, Esc или Ctrl+C — отмена с кодом `2`. В не-TTY (CI, пайпы, тесты) и при передаче других флагов мастер не запускается; `--no-interactive` запрещает его явно. Сохранённые `matrix`, `explore`, `headed`, `recordAll` подхватываются как дефолты, но явные флаги и `--preset` по-прежнему сильнее.
+
 ### Все команды и флаги
 
 ```text
@@ -104,6 +108,8 @@ qa --help
 | Флаг | Описание |
 | --- | --- |
 | `--plan <path>` | Путь к плану (альтернатива позиционному аргументу) |
+| `--wizard`, `-i` | Интерактивный мастер в TTY (цель, устройства, ориентация, матрица, доп. опции) |
+| `--no-interactive` | Явно запретить мастер (CI, пайпы, тесты) |
 | `--preset <fast\|full>` | Готовый профиль запуска |
 | `--target <type>` | `vite-pwa`, `web-url`, `ios-native`, `android-native`, `desktop-app` |
 | `--url <url>` | Живой URL, включает `web-url` и убирает `serverCommand` |
@@ -257,6 +263,7 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 | --- | --- |
 | `qa: command not found` | Выполните `npm run build && npm link` в папке пакета или запускайте `node /путь/к/qa-runner/dist/cli.js` |
 | `qa run` пишет «план не найден» и выходит с кодом 2 | Выполните `qa init`, затем `qa prompt generate --copy` и создайте `qa/test-plan.json`; либо разово укажите `qa run --url <url>` |
+| В терминале `qa run` задаёт вопросы мастера | Это интерактивный режим для голого `qa run` без `qa/config.json`; для скриптов добавьте `--no-interactive` или любые флаги (`--preset fast`) |
 | `Executable doesn't exist ... playwright` | Установите браузеры: `npx playwright install chromium webkit` |
 | Все кейсы `not_configured` | Опишите состояния `empty/edge/loading/error` через `mockRoutes` или `setStorage` в плане |
 | В отчёте много `blockedExternal` и приложение не работает | Добавьте действительно нужный хост в `target.allowHosts` или замокайте запрос через `mockRoutes` |

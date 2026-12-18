@@ -18,10 +18,13 @@ import {
   initProject,
   loadProjectConfig,
   parsePresetName,
+  QA_CONFIG_PATH,
   QA_TEST_PLAN_PATH,
   resolveRunOverrides,
+  saveProjectConfig,
   type RunPresetName,
 } from "./projectConfig.js";
+import { isWizardSupported, runWizard, WizardCancelledError } from "./wizard.js";
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
@@ -60,6 +63,12 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
       Без плана и без --url печатает подсказку быстрого старта и выходит с кодом 2.
       С --url без плана запускает минимальный web-url smoke (goto + checkLayout).
 
+      Интерактивный мастер (только в TTY):
+        qa run --wizard (или -i)  цель, устройства, ориентация, матрица, доп. опции
+        --no-interactive          не запускать мастер (CI, пайпы, тесты)
+        Голый qa run без qa/config.json запускает мастер сам.
+        В не-TTY или при любых других флагах мастер не запускается.
+
       Пресеты:
         --preset fast               ios-phone,android-phone; portrait; matrix smoke; без explore
         --preset full               all; orientation both; matrix pairwise; с explore
@@ -70,6 +79,8 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
 
       Опции запуска:
         --plan <path>               Путь к плану
+        --wizard, -i                Интерактивный мастер (только TTY)
+        --no-interactive            Явно запретить мастер
         --preset <fast|full>        Готовый профиль запуска
         --target <type>             vite-pwa | web-url | ios-native | android-native | desktop-app
         --url <url>                 Живой URL (включает web-url и убирает serverCommand)
@@ -106,6 +117,8 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa prompt generate --copy
   qa validate qa/test-plan.json
   qa run --preset fast
+  qa run --wizard
+  qa run --no-interactive --preset fast
   qa run --preset full --max-combinations 120
   qa run --devices mobile,tablets --orientation both --matrix pairwise
   qa run --flow login-flow --url https://staging.example.test --headed --record-all
@@ -114,6 +127,36 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa report
   qa report --run <runId> --no-open
   qa export-schema --out qa/
+
+Коды выхода: 0 — успех, 1 — есть упавшие тесты, 2 — ошибка конфигурации или аргументов.`;
+
+const RUN_USAGE = `qa run — запуск QA-плана
+
+Использование:
+  qa run [plan] [опции]
+  qa run --wizard
+  qa run --no-interactive [опции]
+
+Интерактивный мастер (только TTY):
+  --wizard, -i       Цель, устройства, ориентация, матрица, explore/headed/record-all.
+                     Можно сохранить выбранные дефолты в qa/config.json.
+  --no-interactive   Явно запретить мастер (CI, пайпы, тесты).
+  Голый qa run без qa/config.json запускает мастер сам.
+  В не-TTY или при передаче других флагов мастер не запускается.
+
+Основные опции:
+  --plan <path>              Путь к плану (по умолчанию qa/test-plan.json)
+  --preset <fast|full>       Готовый профиль запуска
+  --target <type>            vite-pwa | web-url | ios-native | android-native | desktop-app
+  --url <url>                Живой URL (включает web-url и убирает serverCommand)
+  --devices <list>           all, mobile, tablets, desktop, ios-phone, android-phone, ipad, ...
+  --orientation <value>      portrait | landscape | both
+  --matrix <strategy>        smoke | pairwise | full
+  --explore                  Включить BFS-обход UI
+  --headed                   Показывать окна браузера
+  --record-all               Сохранять видео и для успешных кейсов
+  --update-baselines         Перезаписать эталоны qa/baselines
+  --flow, --modules, --disable-modules, --states, --max-* — см. qa --help
 
 Коды выхода: 0 — успех, 1 — есть упавшие тесты, 2 — ошибка конфигурации или аргументов.`;
 
@@ -436,6 +479,8 @@ const RUN_VALUE_FLAGS = new Set([
 ]);
 
 const RUN_BOOLEAN_FLAGS = new Set([
+  "--wizard",
+  "--no-interactive",
   "--headed",
   "--record-all",
   "--update-baselines",
@@ -470,6 +515,8 @@ async function runCommand(args: readonly string[]): Promise<number> {
   const cliOverrides: MutableOverrides = {};
   const positional: string[] = [];
   let presetName: RunPresetName | undefined;
+  let wizardRequested = false;
+  let noInteractive = false;
 
   const setValue = (flag: string, value: string): boolean => {
     switch (flag) {
@@ -526,8 +573,12 @@ async function runCommand(args: readonly string[]): Promise<number> {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "-h" || arg === "--help") {
-      console.log(USAGE);
+      console.log(RUN_USAGE);
       return EXIT_OK;
+    }
+    if (arg === "-i") {
+      wizardRequested = true;
+      continue;
     }
     if (!arg.startsWith("--")) {
       positional.push(arg);
@@ -541,7 +592,9 @@ async function runCommand(args: readonly string[]): Promise<number> {
         console.error(`Flag ${flag} does not take a value\n${USAGE}`);
         return EXIT_CONFIG;
       }
-      if (flag === "--headed") cliOverrides.headed = true;
+      if (flag === "--wizard") wizardRequested = true;
+      else if (flag === "--no-interactive") noInteractive = true;
+      else if (flag === "--headed") cliOverrides.headed = true;
       else if (flag === "--record-all") cliOverrides.recordAll = true;
       else if (flag === "--update-baselines") cliOverrides.updateBaselines = true;
       else if (flag === "--explore") cliOverrides.explore = true;
@@ -576,13 +629,44 @@ async function runCommand(args: readonly string[]): Promise<number> {
   }
 
   const cwd = process.cwd();
-  const config = await loadProjectConfig(cwd);
+  let config = await loadProjectConfig(cwd);
+  const configExists = existsSync(resolve(cwd, QA_CONFIG_PATH));
+  const defaultPlan = findDefaultPlanPath(cwd);
+  const tty = isWizardSupported();
+  const autoWizard = args.length === 0 && !configExists && tty;
+
+  if (!noInteractive && (wizardRequested || autoWizard)) {
+    if (!tty) {
+      if (wizardRequested) {
+        console.error("Интерактивный мастер недоступен: stdin/stdout не TTY. Продолжаю без мастера.");
+      }
+    } else {
+      try {
+        const wizard = await runWizard({ cwd, ...(config ? { config } : {}) });
+        config = wizard.config;
+        if (wizard.save) {
+          const savedPath = await saveProjectConfig(cwd, wizard.config);
+          console.log(`Config saved: ${displayPath(savedPath)}`);
+        }
+      } catch (error) {
+        if (error instanceof WizardCancelledError) {
+          console.error("Мастер отменён. Настройки не изменены.");
+          return EXIT_CONFIG;
+        }
+        throw error;
+      }
+    }
+  }
+
   const resolved: MutableOverrides = { ...resolveRunOverrides(cliOverrides, config, presetName) };
   if (resolved.planPath === undefined) {
-    const defaultPlan = findDefaultPlanPath(cwd);
     if (defaultPlan) {
       resolved.planPath = defaultPlan;
     } else if (resolved.url !== undefined) {
+      resolved.urlOnlyFallback = true;
+    } else if (resolved.target === "web-url" && resolved.baseUrl) {
+      // A wizard-saved web-url config can run the built-in smoke without a plan.
+      resolved.url = resolved.baseUrl;
       resolved.urlOnlyFallback = true;
     } else {
       printRunStartHint();

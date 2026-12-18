@@ -36,6 +36,8 @@ export const RUN_PRESETS = {
 
 export type RunPresetName = keyof typeof RUN_PRESETS;
 
+export type QaConfigMatrixStrategy = "smoke" | "pairwise" | "full";
+
 export interface QaProjectConfig {
   readonly schemaVersion: 1;
   readonly targetType?: TargetType;
@@ -44,6 +46,11 @@ export interface QaProjectConfig {
   readonly serverCommand?: string;
   readonly baseUrl?: string;
   readonly disabledModules: readonly string[];
+  /** Saved by the interactive wizard; optional so existing configs stay valid. */
+  readonly matrix?: QaConfigMatrixStrategy;
+  readonly explore?: boolean;
+  readonly headed?: boolean;
+  readonly recordAll?: boolean;
 }
 
 export interface InitDetection {
@@ -245,6 +252,24 @@ export async function loadProjectConfig(cwd: string): Promise<QaProjectConfig | 
   }
   const disabledModules = data.disabledModules === undefined ? [] : readStringArray(data.disabledModules, "disabledModules");
 
+  let matrix: QaConfigMatrixStrategy | undefined;
+  if (data.matrix !== undefined) {
+    if (data.matrix !== "smoke" && data.matrix !== "pairwise" && data.matrix !== "full") {
+      throw configError(`"matrix" must be one of: smoke, pairwise, full`);
+    }
+    matrix = data.matrix;
+  }
+
+  const booleanField = (field: "explore" | "headed" | "recordAll"): boolean | undefined => {
+    const value = data[field];
+    if (value === undefined) return undefined;
+    if (typeof value !== "boolean") throw configError(`"${field}" must be a boolean`);
+    return value;
+  };
+  const explore = booleanField("explore");
+  const headed = booleanField("headed");
+  const recordAll = booleanField("recordAll");
+
   return {
     schemaVersion: 1,
     ...(targetType !== undefined ? { targetType } : {}),
@@ -253,7 +278,33 @@ export async function loadProjectConfig(cwd: string): Promise<QaProjectConfig | 
     ...(serverCommand !== undefined ? { serverCommand } : {}),
     ...(baseUrl !== undefined ? { baseUrl } : {}),
     disabledModules,
+    ...(matrix !== undefined ? { matrix } : {}),
+    ...(explore !== undefined ? { explore } : {}),
+    ...(headed !== undefined ? { headed } : {}),
+    ...(recordAll !== undefined ? { recordAll } : {}),
   };
+}
+
+/** Writes qa/config.json with wizard defaults; never touches test-plan.json. */
+export async function saveProjectConfig(cwd: string, config: QaProjectConfig): Promise<string> {
+  const dir = resolve(cwd);
+  await mkdir(resolve(dir, QA_DIR), { recursive: true });
+  const file = resolve(dir, QA_CONFIG_PATH);
+  const data = {
+    schemaVersion: 1 as const,
+    ...(config.targetType !== undefined ? { targetType: config.targetType } : {}),
+    ...(config.devices !== undefined ? { devices: config.devices } : {}),
+    ...(config.orientation !== undefined ? { orientation: config.orientation } : {}),
+    ...(config.serverCommand !== undefined ? { serverCommand: config.serverCommand } : {}),
+    ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
+    disabledModules: config.disabledModules,
+    ...(config.matrix !== undefined ? { matrix: config.matrix } : {}),
+    ...(config.explore !== undefined ? { explore: config.explore } : {}),
+    ...(config.headed !== undefined ? { headed: config.headed } : {}),
+    ...(config.recordAll !== undefined ? { recordAll: config.recordAll } : {}),
+  };
+  await writeFile(file, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  return file;
 }
 
 type MutableOverrides = { -readonly [K in keyof RunOverrides]: RunOverrides[K] };
@@ -292,6 +343,18 @@ export function resolveRunOverrides(
     }
     if (cliOverrides.disableModules === undefined && config.disabledModules.length > 0) {
       resolved.disableModules = config.disabledModules.join(",");
+    }
+    if (cliOverrides.matrix === undefined && config.matrix !== undefined) {
+      resolved.matrix = config.matrix;
+    }
+    if (cliOverrides.explore === undefined && config.explore !== undefined) {
+      resolved.explore = config.explore;
+    }
+    if (cliOverrides.headed === undefined && config.headed !== undefined) {
+      resolved.headed = config.headed;
+    }
+    if (cliOverrides.recordAll === undefined && config.recordAll !== undefined) {
+      resolved.recordAll = config.recordAll;
     }
   }
 
