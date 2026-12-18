@@ -9,7 +9,7 @@
 2. Найди реальные маршруты/экраны (`pages/`, `app/`, `routes/`, `src/views`, роутер), ключевые пользовательские сценарии (вход, список, форма, фильтры, модалки, пустые/ошибочные состояния).
 3. Найди API-эндпоинты и их формы ответов (`fetch`/`axios`/`server routes`/OpenAPI), чтобы описать `target.mockRoutes`.
 4. Собери существующие `data-testid`, `role`, `aria-label`, `label`, видимые тексты. Ищи в исходниках, а не в догадках.
-5. Проверь, есть ли уже `test-plan.json` и `qa/baselines/`; не перезаписывай чужие изменения без необходимости.
+5. Проверь, есть ли уже `qa/test-plan.json` (или `test-plan.json` в корне) и `qa/baselines/`; не перезаписывай чужие изменения без необходимости.
 
 ## 2. Выбор target
 
@@ -61,16 +61,16 @@
 
 ## 8. Обязательная проверка
 
-Пиши `test-plan.json` в корень проекта (или путь, указанный пользователем). Затем запускай валидацию и исправляй план, пока команда не завершится с кодом 0:
+Пиши `qa/test-plan.json` в папку `qa/` проекта (или путь, указанный пользователем). Затем запускай валидацию и исправляй план, пока команда не завершится с кодом 0:
 
 ```bash
-qa validate test-plan.json
+qa validate qa/test-plan.json
 # если бинарь qa не установлен:
-npm run qa -- validate test-plan.json
-npx tsx src/cli.ts validate test-plan.json
+npm run qa -- validate qa/test-plan.json
+npx tsx src/cli.ts validate qa/test-plan.json
 ```
 
-Полезные команды: `qa export-schema --out qa/`, `qa run test-plan.json --url <url> --devices mobile --matrix smoke`, `qa run ... --explore`, `qa report`. Не запускай реальные браузерные прогоны, если окружение/бинарники не готовы — сообщи об этом.
+Полезные команды: `qa init`, `qa export-schema --out qa/`, `qa run --preset fast`, `qa run --url <url> --devices mobile --matrix smoke`, `qa run ... --explore`, `qa report`. Не запускай реальные браузерные прогоны, если окружение/бинарники не готовы — сообщи об этом.
 
 ## 9. Формат итогового ответа агента
 

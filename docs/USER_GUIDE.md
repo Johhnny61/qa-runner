@@ -1,0 +1,291 @@
+# Руководство пользователя qa-runner
+
+qa-runner — консольный QA-раннер для веб-приложений (Vite/PWA и любые сайты по URL). Он запускает сценарии в Playwright на матрице устройств, тем, сетей и состояний данных, проверяет layout, motion, visual diff, консоль и сеть, умеет обходить интерфейс BFS-обходчиком и собирает самодостаточный HTML-отчёт и машиночитаемый JSON.
+
+## 1. Первый запуск
+
+Требования: Node.js >= 20.
+
+```bash
+npm install
+npm run build
+npx playwright install chromium webkit
+npm link
+```
+
+После `npm link` команда `qa` доступна в PATH. Если связывать пакет не хочется, используйте `node dist/cli.js` вместо `qa` (в этом руководстве везде подразумевается `qa`).
+
+Базовый цикл из четырёх команд в папке проекта:
+
+```bash
+qa init                      # определить стек, создать qa/config.json, qa/schema.json и запись в .gitignore
+qa prompt generate --copy    # скопировать готовый промт для ИИ-генератора плана
+qa run --preset fast         # быстрый прогон: ios-phone + android-phone, portrait, matrix smoke
+qa report                    # открыть qa/.runs/latest/report.html
+```
+
+Что делает `qa init`:
+
+- определяет тип проекта: Vite/PWA по `package.json` (зависимости или скрипты с `vite`) и `vite.config.*`; если признаков нет, включает режим `web-url` и печатает подсказку;
+- создаёт папку `qa/` и записывает актуальную схему `qa/schema.json`;
+- создаёт `qa/config.json` с дефолтами: `devices: ["all"]`, `orientation: "portrait"`, `serverCommand`, `baseUrl`, `disabledModules: []` (плюс `targetType`);
+- безопасно добавляет `qa/.runs/` в `.gitignore`, если такой строки ещё нет;
+- не перезаписывает существующий `qa/config.json` без `qa init --force` и никогда не изменяет `test-plan.json`;
+- печатает следующие шаги: `qa prompt generate`, `qa run`, `qa report`.
+
+План по умолчанию ищется в `qa/test-plan.json`, затем в корневом `test-plan.json` (для совместимости). Путь можно задать явно: `qa run path/to/plan.json`. Команда `qa validate` без аргумента проверяет план по тем же правилам.
+
+Коды выхода: `0` — успех, `1` — есть упавшие тесты, `2` — ошибка конфигурации, плана или аргументов. Если запустить `qa run` без плана и без `--url`, команда печатает подсказку про `qa init` и `qa prompt generate` и завершается с кодом `2`. Если указан `--url`, а плана нет, запускается минимальный web-url smoke: `goto /` и `checkLayout` с проверкой отсутствия горизонтального переполнения.
+
+## 2. Vite/PWA и обычные сайты по --url
+
+### Vite/PWA
+
+Если `qa init` нашёл Vite, в `qa/config.json` появится:
+
+```json
+{
+  "schemaVersion": 1,
+  "targetType": "vite-pwa",
+  "devices": ["all"],
+  "orientation": "portrait",
+  "serverCommand": "npm run dev -- --port 5173",
+  "baseUrl": "http://localhost:5173",
+  "disabledModules": []
+}
+```
+
+Для цели `vite-pwa` раннер сначала проверяет, отвечает ли `baseUrl`. Если сервер уже запущен, он переиспользуется. Если нет — запускается `serverCommand`, раннер ждёт готовности до 60 секунд, а после прогона всегда останавливает процесс. `serverCommand` можно поменять в `qa/config.json` или в `target.serverCommand` плана; `baseUrl` — в конфиге или в `target.baseUrl` плана. При запуске `qa run` значения из `qa/config.json` перекрывают соответствующие значения плана, но явные флаги командной строки сильнее и конфига, и плана.
+
+### Обычные сайты по URL
+
+Для Next.js, React, Vue, статического сайта, staging или production-стенда используйте цель `web-url`: сервер не запускается, `serverCommand` не нужен.
+
+```bash
+# разовый прогон по готовому плану
+qa run qa/test-plan.json --url https://staging.example.test
+
+# минимальный smoke без плана (goto / + checkLayout)
+qa run --url https://example.test --preset fast
+
+# или пропишите baseUrl в qa/config.json и запускайте без --url
+qa run --preset fast
+```
+
+Флаг `--url` всегда включает цель `web-url`, переопределяет `baseUrl` и удаляет `serverCommand`. Если в проекте нет Vite, `qa init` создаёт `qa/config.json` с `targetType: "web-url"`, пустыми `baseUrl` и `serverCommand` — заполните `baseUrl` вручную или используйте `--url`.
+
+Внешние запросы по умолчанию блокируются `network-guard` (`blockExternal: true`). Домен самого `baseUrl` разрешён автоматически. Необходимые внешние хосты перечислите в `target.allowHosts` плана осознанно; всё, что можно замокать, лучше описать через `target.mockRoutes`.
+
+## 3. Пресеты и все флаги
+
+### Пресеты `qa run`
+
+| Пресет | Устройства | Ориентация | Матрица | Explore |
+| --- | --- | --- | --- | --- |
+| `--preset fast` | `ios-phone,android-phone` | `portrait` | `smoke` | выключен |
+| `--preset full` | `all` | `both` | `pairwise` | включён |
+
+Приоритет настроек: явные флаги командной строки > `--preset` > `qa/config.json` > значения плана. Например, `qa run --preset fast --devices desktop --matrix pairwise` использует устройства и матрицу из флагов, а ориентацию `portrait` из пресета. Флаг `--explore` вместе с `--preset fast` включает обход (явный флаг сильнее пресета). Пресет `full` включает `module-explorer`, даже если он был перечислен в `disabledModules` конфига; явный `--disable-modules module-explorer` всё равно побеждает. Остальные `disabledModules` из конфига сохраняются.
+
+### Все команды и флаги
+
+```text
+qa init [--force]
+qa prompt <generate|update|fix> [--copy]
+qa validate [path]
+qa export-schema [--out <dir>]
+qa run [plan] [опции]
+qa report [--path <file> | --run <runId> | --root <dir>] [--no-open]
+qa --help
+```
+
+Опции `qa run`:
+
+| Флаг | Описание |
+| --- | --- |
+| `--plan <path>` | Путь к плану (альтернатива позиционному аргументу) |
+| `--preset <fast\|full>` | Готовый профиль запуска |
+| `--target <type>` | `vite-pwa`, `web-url`, `ios-native`, `android-native`, `desktop-app` |
+| `--url <url>` | Живой URL, включает `web-url` и убирает `serverCommand` |
+| `--devices <list>` | Классы и алиасы через запятую: `all`, `mobile`, `tablets`, `desktop`, `android-phone`, `ios-phone`, `desktop-webkit`, `ipad`, `android-tablet` |
+| `--orientation <value>` | `portrait`, `landscape`, `both` |
+| `--flow <id>` | Запустить только один flow; верхнеуровневые `steps` имеют id `main` |
+| `--modules <list>` | Allowlist плагинов/модулей через запятую |
+| `--disable-modules <list>` | Denylist плагинов/модулей; побеждает `--modules` |
+| `--matrix <strategy>` | `smoke` (по умолчанию), `pairwise`, `full` |
+| `--states <list>` | Состояния данных: `default`, `empty`, `edge`, `loading`, `error`, `offline` |
+| `--max-combinations <n>` | Жёсткий лимит комбинаций (по умолчанию 60) |
+| `--explore` | Включить BFS-обход UI (`module-explorer`) |
+| `--max-depth <n>` | Максимальная глубина обхода (по умолчанию 2) |
+| `--max-actions <n>` | Максимум действий обхода (по умолчанию 25) |
+| `--max-time-ms <ms>` | Бюджет времени обхода в миллисекундах (по умолчанию 30000) |
+| `--allow-destructive` | Разрешить обходу кликать элементы, похожие на destructive |
+| `--headed` | Показывать окна браузера |
+| `--record-all` | Сохранять видео и для успешных кейсов (падения пишутся всегда) |
+| `--update-baselines` | Перезаписать эталоны в `qa/baselines` текущими скриншотами |
+
+Плагины и модули: `network-guard`, `probe-console-net`, `probe-layout`, `probe-motion`, `probe-visual`, `module-matrix`, `module-explorer`, `reporter-json`, `reporter-html`, `reporter-cloud`. `reporter-json` и `reporter-html` включаются автоматически, если их явно не отключить через `--disable-modules`; `module-explorer` по умолчанию выключен; `reporter-cloud` — заглушка, включается только через `--modules reporter-cloud`.
+
+Примеры:
+
+```bash
+qa run --preset fast
+qa run --preset full --max-combinations 120
+qa run --devices mobile,tablets --orientation both --matrix pairwise
+qa run --states default,empty,error --max-combinations 40
+qa run --flow login-flow --url https://staging.example.test --headed --record-all
+qa run --modules module-explorer,probe-motion
+qa run --disable-modules probe-motion,reporter-html
+qa run --explore --max-depth 2 --max-actions 25 --max-time-ms 30000 --allow-destructive
+qa run --record-all --update-baselines
+```
+
+В конце каждого `qa run` печатаются три короткие подсказки: путь и команда `qa report`; при падениях — точная команда `npx playwright show-trace` для первого `trace.zip` и команда `qa prompt fix --copy`; без падений — быстрый повтор и ссылка на `qa --help`.
+
+## 4. Как устроен qa/config.json
+
+`qa/config.json` хранит только дефолты для CLI-запуска, а не полный план. Его создаёт `qa init`:
+
+```json
+{
+  "schemaVersion": 1,
+  "targetType": "vite-pwa",
+  "devices": ["all"],
+  "orientation": "portrait",
+  "serverCommand": "npm run dev -- --port 5173",
+  "baseUrl": "http://localhost:5173",
+  "disabledModules": []
+}
+```
+
+Поля:
+
+| Поле | Назначение |
+| --- | --- |
+| `schemaVersion` | Версия формата конфига, сейчас `1` |
+| `targetType` | `vite-pwa` или `web-url` (допустимы и будущие типы из схемы); определяет тип цели по умолчанию |
+| `devices` | Список селекторов устройств или строка через запятую; в файле `qa init` пишется массив `["all"]` |
+| `orientation` | `portrait`, `landscape` или `both` |
+| `serverCommand` | Команда запуска локального сервера; пустая строка означает «не переопределять» |
+| `baseUrl` | URL цели по умолчанию; пустая строка означает «не переопределять» |
+| `disabledModules` | Список id модулей, отключаемых по умолчанию; массив или строка через запятую |
+
+Если какого-то поля нет, оно не переопределяет план. Явные флаги `--url`, `--target`, `--devices`, `--orientation`, `--disable-modules`, `--explore` (и `--preset`) имеют приоритет над конфигом. `--disable-modules` из командной строки заменяет `disabledModules` из конфига, а не дополняет его. Некорректный JSON, неизвестное устройство, ориентация или неизвестный плагин дают понятную ошибку конфигурации и код выхода `2`.
+
+`qa init --force` перезаписывает только `qa/config.json` (и обновляет `qa/schema.json`), но не трогает `qa/test-plan.json` и корневой `test-plan.json`.
+
+## 5. Матрица и ограничения движков
+
+Матрица строится модулем `module-matrix` из факторов плана: устройство, ориентация, цветовая схема, `reducedMotion`, сеть, `cpuThrottle`, опциональные `locale` и `timezone`, состояние данных.
+
+- `smoke` — одна комбинация: первые значения всех факторов. Поэтому при `devices: ["all"]` smoke берёт первое устройство (`android-phone`); пресет `fast` ставит первыми `ios-phone,android-phone`, поэтому smoke идёт по `ios-phone` (portrait), а `android-phone` попадёт в матрицу только в `pairwise`/`full` или при явном списке устройств.
+- `pairwise` — жадное попарное покрытие: каждая пара значений факторов встречается хотя бы в одной комбинации. Обычно даёт десятки комбинаций вместо тысяч.
+- `full` — полное декартово произведение. Если комбинаций больше `--max-combinations` (по умолчанию 60), раннер завершается с кодом `2` и подсказывает поднять лимит явно.
+
+Устройства: пять базовых классов `android-phone`, `ios-phone`, `desktop`, `ipad`, `android-tablet`; `desktop-webkit` включается только явным указанием. Алиасы: `mobile` = оба телефона, `tablets` = оба планшета, `desktop` = desktop, `all` = пять базовых классов (без `desktop-webkit`). Десктопы всегда работают в landscape-профиле.
+
+Состояния данных:
+
+- `default` и `offline` встроены;
+- `empty`, `edge`, `loading`, `error` должны быть описаны в `test-plan.json`: через `target.mockRoutes` (пустой ответ, длинные/специальные значения, задержка >= 2000 мс, статус >= 500 или явный маркер состояния в URL, заголовке или теле) либо через шаги `setStorage` с ключом, содержащим `state|scenario|fixture|mock`. Иначе комбинация честно получает статус `not_configured` и не запускается.
+
+Ограничения и честные статусы:
+
+- WebKit в Playwright — не реальный iOS Safari: нет Apple-железа, версии iOS, нативной клавиатуры, инерции скролла и реальной GPU-производительности. Это ограничение всегда показывается в отчёте.
+- Chromium mobile — не реальное Android-устройство: нет OEM-браузера, радио, сенсоров и нативной производительности.
+- Desktop-эмуляция запускается на машине разработчика; шрифты, GPU и устройства ввода могут отличаться.
+- `cpuThrottle: 4` работает только в Chromium через CDP. В WebKit такая комбинация получает статус `skipped` с причиной, а не тихо исключается.
+- Предупреждения layout (например, слишком маленький touch-target) дают статус `warn`, а не `failed`.
+
+## 6. Разбор report.html и trace.zip
+
+Артефакты по умолчанию лежат в `qa/.runs/`:
+
+```text
+qa/.runs/
+  index.json                 # последние до 100 прогонов
+  latest/report.html         # свежий HTML-отчёт
+  latest/report.json         # свежий JSON-отчёт
+  <runId>/report.html
+  <runId>/report.json
+  <runId>/<label>.webm       # видео упавшего кейса (или всех при --record-all)
+  <runId>/<label>/failure.png
+  <runId>/<label>/failure.json
+  <runId>/<label>/trace.zip
+  <runId>/<label>/...        # скриншоты, midframe, diff
+```
+
+`report.html` — один статический файл без CDN, внешних скриптов и абсолютных путей. В нём есть:
+
+- сворачиваемый блок «Как читать отчет»: легенда статусов, объяснение `blockedExternal`, ограничения WebKit и три главные команды;
+- сводка, баннер ограничений движков, usage и таблица активных/отключённых модулей;
+- матрица комбинаций с фильтрами по устройству, ориентации, теме, состоянию данных и статусу;
+- карта автообхода (экраны, переходы, пропущенные элементы) при `--explore`;
+- карточки прогонов: шаги, SVG-график `frameDeltas` с порогом, visual diff с вкладками «Эталон / Новый / Diff», видео, `failure.png`, логи консоли, ошибки страницы, неудавшиеся запросы, битые изображения, `blockedExternal` и точная команда trace;
+- у каждого упавшего теста — кнопка «Скопировать для ИИ». Она копирует готовый plain-text запрос: название теста, flow, устройство, ориентацию, ошибку, относительные пути к `report.json`, видео, скриншоту и trace, а также команду проверки `qa run --flow ... --devices ... --orientation ...`.
+
+Статусы: `passed` — всё прошло; `failed` — есть падение шага, проверки или диагностики; `warn` — прошло с некритичными предупреждениями; `skipped` — комбинация не запускалась (например, CPU-throttle в WebKit); `not_configured` — состояние данных не описано в плане.
+
+`blockedExternal` — запросы к внешним хостам, которые заблокировал `network-guard`, чтобы прогон не обращался к реальным внешним сервисам и базам. Если хосты перечислены в `blockedExternal`, а приложение без них ломается, добавьте нужный хост в `allowHosts` осознанно или опишите ответ через `mockRoutes`.
+
+Как смотреть trace:
+
+```bash
+npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
+# точная команда для конкретного падения есть в report.html и в подсказке после qa run
+```
+
+Команда `qa report` печатает путь к `report.html` и пытается открыть его браузером ОС (`open`, `xdg-open` или `cmd start`); при неудаче печатает путь для ручного открытия. Флаги: `--no-open` (только путь), `--run <runId>` (конкретный прогон), `--path <file>` (конкретный HTML), `--root <dir>` (другой корень артефактов). Если отчёта ещё нет, команда завершается с кодом `2` и просит сначала выполнить `qa run`.
+
+## 7. Как подключать ИИ
+
+Встроенные промты не содержат markdown-символов и включают реальные абсолютные пути к текущей папке проекта и пакету qa-runner (`prompts/GENERATOR.md`, `prompts/FIX_BUGS.md`, `qa/schema.json`, `dist/cli.js`).
+
+1. `qa init` — подготовить `qa/config.json`, `qa/schema.json` и `.gitignore`.
+2. `qa prompt generate --copy` — вывести и скопировать промт генерации плана. ИИ читает `prompts/GENERATOR.md` и `qa/schema.json`, сканирует проект, создаёт `qa/test-plan.json`, перечисляет недостающие `data-testid` и добивается `qa validate qa/test-plan.json` с кодом `0`.
+3. `qa run --preset fast` — первый прогон.
+4. При падениях: кнопка «Скопировать для ИИ» в `report.html`, либо `qa prompt fix --copy`. Промт содержит путь к `report.json` и краткий список id упавших прогонов; ИИ читает `prompts/FIX_BUGS.md`, только `report.json` и указанные файлы кода, не удаляет тесты, чинит причину и перезапускает только упавший flow.
+5. После изменений в коде: `qa prompt update` (или `qa prompt update --copy`) — промт инкрементального обновления `qa/test-plan.json` по `git diff`.
+
+`--copy` пытается скопировать текст в буфер обмена ОС: `pbcopy` на macOS, `wl-copy` или `xclip` на Linux, `clip` на Windows. Если буфер недоступен, ошибка не роняет команду: промт в любом случае остаётся в stdout. Служебное сообщение о копировании выводится в stderr, поэтому stdout всегда можно безопасно перенаправить в файл или другую команду.
+
+Правила безопасности: используйте только демо-аккаунты, демо-тенанты и мок-данные; не направляйте планы на production-базу; не коммитьте секреты в `qa/test-plan.json`; мутации описывайте через `mockRoutes`.
+
+## 8. Частые проблемы и решения
+
+| Проблема | Решение |
+| --- | --- |
+| `qa: command not found` | Выполните `npm run build && npm link` в папке пакета или запускайте `node /путь/к/qa-runner/dist/cli.js` |
+| `qa run` пишет «план не найден» и выходит с кодом 2 | Выполните `qa init`, затем `qa prompt generate --copy` и создайте `qa/test-plan.json`; либо разово укажите `qa run --url <url>` |
+| `Executable doesn't exist ... playwright` | Установите браузеры: `npx playwright install chromium webkit` |
+| Все кейсы `not_configured` | Опишите состояния `empty/edge/loading/error` через `mockRoutes` или `setStorage` в плане |
+| В отчёте много `blockedExternal` и приложение не работает | Добавьте действительно нужный хост в `target.allowHosts` или замокайте запрос через `mockRoutes` |
+| `Matrix full: ... exceed --max-combinations=60` | Поднимите лимит явно: `--max-combinations 200` (или используйте `pairwise`) |
+| WebKit-комбинации со статусом `skipped` | Это ожидаемо для `cpuThrottle: 4` (CDP есть только в Chromium); уберите throttling для WebKit или используйте Chromium |
+| `qa init` не обновил `qa/config.json` | Файл уже существовал; используйте `qa init --force` (план при этом не перезаписывается) |
+| Порт 5173 занят или сервер не стартует | Если по `baseUrl` уже отвечает сервер, он переиспользуется; иначе измените `baseUrl`/`serverCommand` в `qa/config.json` или в плане |
+| `qa validate` показывает ошибки схемы | Читайте сообщения с путём поля; сверяйтесь с `qa/schema.json` и `prompts/GENERATOR.md`, сырые CSS-селекторы запрещены |
+| `qa report` не находит отчёт | Сначала выполните `qa run`; проверьте `--run`, `--path` или `--root`; старые отчёты в `.runs/` поддерживаются как fallback |
+| Visual diff показывает отличия | Откройте вкладки «Эталон / Новый / Diff» в отчёте; если изменение ожидаемое, обновите эталоны `--update-baselines` |
+| Переносы/шрифты отличаются на другой ОС | Скриншотные эталоны чувствительны к платформе; запускайте baseline-прогоны в том же окружении или задавайте допуск `maxDiffRatio` |
+| `--copy` не копирует, но команда успешна | Буфер обмена недоступен (например, нет `xclip`/`wl-copy` в Linux без GUI); текст промта уже выведен в stdout |
+| Ошибки консоли валят прогон | Исправьте ошибку в приложении или добавьте безопасный шаблон в `ignoreConsolePatterns` плана |
+| Не удаётся открыть trace.zip | Установите зависимости и запустите точную команду из отчёта: `npx playwright show-trace <относительный путь>/trace.zip` |
+
+## 9. Карта расширений
+
+Архитектура разделена на контракты, драйверы, цели, плагины и репортёры.
+
+| Слой | Где находится | Как расширять |
+| --- | --- | --- |
+| Схема плана | `src/contracts/schema.ts`, `qa/schema.json` | Новые поля и типы целей; после изменения схемы обновляйте `qa/schema.json` через `qa export-schema --out qa/` |
+| Драйверы устройств | `src/drivers/types.ts` (`DeviceDriver`), `src/drivers/playwrightDriver.ts`, `src/drivers/devices.ts` | Будущие нативные драйверы `driver-ios-sim`, `driver-appium`, `driver-maestro` реализуют контракт `DeviceDriver` и регистрируются в целевом слое |
+| Цели | `src/targets/index.ts`, `types.ts`, `vitePwaTarget.ts`, `webUrlTarget.ts`, `stubs.ts`, `serverManager.ts` | `ios-native`, `android-native`, `desktop-app` уже зарезервированы в схеме и обслуживаются заглушками; подключите реальный адаптер в `createTargetAdapter` |
+| Плагины и модули | `src/plugins/index.ts`, `src/core/pluginRegistry.ts` | Плагин `QaPlugin` видов `guard`, `probe`, `module`, `reporter`; хуки `onBeforeRun`, `onContextCreate`, `onBeforeStep`, `onAfterStep`, `onAfterFlow`, `onFailure`, `onReport`; команды шагов через `commands` |
+| Матрица и обход | `src/modules/matrix.ts`, `src/modules/explorer.ts` | Новые стратегии/факторы матрицы и логика BFS-обхода |
+| Репортёры | `src/reporters/jsonReporter.ts`, `htmlReporter.ts`, `reportTypes.ts` | JSON-схема отчёта `schemaVersion 1`, статический HTML, облачная заглушка |
+| ИИ-промты | `src/prompts.ts`, `prompts/GENERATOR.md`, `prompts/FIX_BUGS.md` | Шаблоны промтов и инструкции для агентов |
+| Конфиг и пресеты | `src/projectConfig.ts` | Дефолты `qa/config.json`, автодетект стека, пресеты `fast`/`full`, слияние приоритетов |
+| Облако и подписка | `src/reporters/cloudReporterStub.ts`, `src/core/entitlement.ts` | `reporter-cloud` по умолчанию выключен, проверяет `entitlement.cloudUpload` и переменную `QA_CLOUD_ENDPOINT`, готовит payload `qa-cloud-upload-request` локально и ничего не отправляет; включение: `--modules reporter-cloud`. Реальная загрузка подключается в будущем без изменения отчёта |
+
+Будущие нативные драйверы и облачная загрузка не меняют формат плана и отчёта: план уже поддерживает `ios-native`, `android-native`, `desktop-app`, а `QaReport` и `reporter-cloud` готовы к появлению реального транспорта.

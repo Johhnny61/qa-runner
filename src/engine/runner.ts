@@ -71,6 +71,12 @@ export interface RunOverrides {
   readonly planPath?: string;
   readonly target?: string;
   readonly url?: string;
+  /** Internal/config default override (CLI flags still win over config). */
+  readonly baseUrl?: string;
+  /** Internal/config default override (CLI flags still win over config). */
+  readonly serverCommand?: string;
+  /** Run a minimal web-url smoke plan when no plan file exists but --url was given. */
+  readonly urlOnlyFallback?: boolean;
   readonly devices?: string;
   readonly orientation?: string;
   readonly flow?: string;
@@ -214,9 +220,52 @@ async function loadPlan(cwd: string, planPathInput: string | undefined): Promise
   return { plan: parsed.data, path: planPath };
 }
 
+function createMinimalWebPlan(url: string): TestPlan {
+  return {
+    schemaVersion: 1,
+    target: {
+      type: "web-url",
+      baseUrl: url,
+      allowHosts: [],
+      blockExternal: true,
+      mockRoutes: [],
+    },
+    devices: { classes: ["android-phone"], orientation: "portrait" },
+    modules: { enabled: [], disabled: [] },
+    matrix: {
+      colorScheme: ["light"],
+      reducedMotion: ["no-preference"],
+      orientation: ["portrait"],
+      network: ["online"],
+      cpuThrottle: [1],
+      dataStates: ["default"],
+    },
+    globalChecks: {
+      consoleErrors: true,
+      pageErrors: true,
+      failedRequests: true,
+      brokenImages: true,
+      horizontalOverflow: true,
+      minTapTargetPx: 44,
+    },
+    ignoreConsolePatterns: [],
+    steps: [
+      { action: "goto", url: "/" },
+      { action: "checkLayout", checks: ["no-horizontal-overflow"] },
+    ],
+    flows: [],
+  };
+}
+
 function applyOverrides(rawPlan: TestPlan, options: RunOverrides): TestPlan {
   const plan = structuredClone(rawPlan);
 
+  if (options.baseUrl !== undefined && options.baseUrl.length > 0) {
+    plan.target.baseUrl = options.baseUrl;
+  }
+  if (options.serverCommand !== undefined && options.serverCommand.length > 0) {
+    plan.target.serverCommand = options.serverCommand;
+  }
   if (options.url !== undefined) {
     plan.target.type = "web-url";
     plan.target.baseUrl = options.url;
@@ -227,6 +276,20 @@ function applyOverrides(rawPlan: TestPlan, options: RunOverrides): TestPlan {
       throw new RunnerConfigError(`Unknown --target "${options.target}". Valid: ${TARGET_TYPES.join(", ")}`);
     }
     plan.target.type = options.target as TargetType;
+  }
+  if (plan.target.type === "web-url") delete plan.target.serverCommand;
+  if (plan.target.type === "web-url" || plan.target.type === "vite-pwa") {
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(plan.target.baseUrl);
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+      throw new RunnerConfigError(
+        `Invalid baseUrl "${plan.target.baseUrl}" for target ${plan.target.type}: expected an http(s) URL`,
+      );
+    }
   }
   if (options.devices !== undefined) {
     try {
@@ -363,7 +426,10 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
   const cwd = options.cwd ?? process.cwd();
-  const { plan: rawPlan, path: planPath } = await loadPlan(cwd, options.planPath);
+  const { plan: rawPlan, path: planPath } =
+    options.urlOnlyFallback === true && options.url !== undefined
+      ? { plan: createMinimalWebPlan(options.url), path: "(minimal web-url plan)" }
+      : await loadPlan(cwd, options.planPath);
   const overridden = applyOverrides(rawPlan, options);
   const validated = TestPlanSchema.safeParse(overridden);
   if (!validated.success) throw configErrorFromIssues(planPath, validated.error.issues);

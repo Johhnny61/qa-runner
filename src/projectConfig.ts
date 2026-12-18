@@ -1,0 +1,379 @@
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { writeJsonSchema } from "./contracts/exportJsonSchema.js";
+import {
+  ORIENTATIONS,
+  TARGET_TYPES,
+  type DeviceSelector,
+  type Orientation,
+  type TargetType,
+} from "./contracts/schema.js";
+import { parseDeviceSelectors } from "./drivers/devices.js";
+import { RunnerConfigError, type RunOverrides } from "./engine/runner.js";
+
+export const QA_DIR = "qa";
+export const QA_CONFIG_PATH = "qa/config.json";
+export const QA_SCHEMA_PATH = "qa/schema.json";
+export const QA_TEST_PLAN_PATH = "qa/test-plan.json";
+export const LEGACY_TEST_PLAN_PATH = "test-plan.json";
+export const GITIGNORE_RUNS_ENTRY = "qa/.runs/";
+
+export const RUN_PRESETS = {
+  fast: {
+    devices: "ios-phone,android-phone",
+    orientation: "portrait",
+    matrix: "smoke",
+    explore: false,
+  },
+  full: {
+    devices: "all",
+    orientation: "both",
+    matrix: "pairwise",
+    explore: true,
+  },
+} as const;
+
+export type RunPresetName = keyof typeof RUN_PRESETS;
+
+export interface QaProjectConfig {
+  readonly schemaVersion: 1;
+  readonly targetType?: TargetType;
+  readonly devices?: readonly DeviceSelector[];
+  readonly orientation?: Orientation;
+  readonly serverCommand?: string;
+  readonly baseUrl?: string;
+  readonly disabledModules: readonly string[];
+}
+
+export interface InitDetection {
+  readonly targetType: "vite-pwa" | "web-url";
+  readonly baseUrl: string;
+  readonly serverCommand: string;
+  readonly reason: string;
+}
+
+export interface InitProjectResult {
+  readonly detection: InitDetection;
+  readonly configPath: string;
+  readonly configWritten: boolean;
+  readonly configExisted: boolean;
+  readonly schemaPath: string;
+  readonly gitignoreAdded: boolean;
+  readonly existingPlans: readonly string[];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function configError(detail: string): RunnerConfigError {
+  return new RunnerConfigError(`Config error: ${QA_CONFIG_PATH}: ${detail}`);
+}
+
+function readStringArray(raw: unknown, field: string): string[] {
+  const items = typeof raw === "string" ? raw.split(",") : raw;
+  if (!Array.isArray(items) || items.some((item) => typeof item !== "string")) {
+    throw configError(`"${field}" must be a string or an array of strings`);
+  }
+  const result: string[] = [];
+  for (const part of items as string[]) {
+    for (const token of part.split(",")) {
+      const clean = token.trim();
+      if (clean && !result.includes(clean)) result.push(clean);
+    }
+  }
+  return result;
+}
+
+export function parsePresetName(value: string): RunPresetName {
+  if (value === "fast" || value === "full") return value;
+  throw new RunnerConfigError(`Unknown --preset "${value}". Valid: fast, full`);
+}
+
+function viteConfigPresent(files: readonly string[]): string | undefined {
+  return files.find((name) => /^vite\.config\.(?:[cm]?[jt]s)$/.test(name));
+}
+
+/** Detects Vite/PWA by package.json and vite.config.*; everything else falls back to web-url mode. */
+export async function detectProject(cwd: string): Promise<InitDetection> {
+  const dir = resolve(cwd);
+  const evidence: string[] = [];
+  let pkg: Record<string, unknown> | undefined;
+  try {
+    const raw = await readFile(resolve(dir, "package.json"), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (isRecord(parsed)) pkg = parsed;
+    else evidence.push("package.json не является объектом");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") evidence.push(`package.json не прочитан: ${errorMessage(error)}`);
+  }
+
+  let files: string[] = [];
+  try {
+    files = await readdir(dir);
+  } catch {
+    files = [];
+  }
+  const viteConfig = viteConfigPresent(files);
+
+  let hasViteDependency = false;
+  let hasViteScript = false;
+  if (pkg) {
+    for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const) {
+      const deps = pkg[field];
+      if (isRecord(deps) && ("vite" in deps || "vite-plugin-pwa" in deps)) hasViteDependency = true;
+    }
+    if (isRecord(pkg.scripts)) {
+      hasViteScript = Object.values(pkg.scripts).some((value) => typeof value === "string" && /\bvite\b/.test(value));
+    }
+  }
+
+  const reasons: string[] = [];
+  if (hasViteDependency) reasons.push("package.json: vite");
+  if (viteConfig) reasons.push(viteConfig);
+  if (hasViteScript) reasons.push("package.json: scripts содержат vite");
+  if (reasons.length > 0) {
+    const scripts = pkg && isRecord(pkg.scripts) ? pkg.scripts : {};
+    const hasDevScript = typeof scripts.dev === "string" && scripts.dev.trim().length > 0;
+    const hasStartScript = typeof scripts.start === "string" && scripts.start.trim().length > 0;
+    const serverCommand = hasDevScript
+      ? "npm run dev -- --port 5173"
+      : hasStartScript
+        ? "npm start -- --port 5173"
+        : "npx vite --port 5173";
+    return {
+      targetType: "vite-pwa",
+      baseUrl: "http://localhost:5173",
+      serverCommand,
+      reason: reasons.join(", "),
+    };
+  }
+
+  return {
+    targetType: "web-url",
+    baseUrl: "",
+    serverCommand: "",
+    reason: "Vite не найден в package.json и vite.config.* — выбран режим web-url",
+  };
+}
+
+export function defaultProjectConfig(detection: InitDetection): QaProjectConfig {
+  return {
+    schemaVersion: 1,
+    targetType: detection.targetType,
+    devices: ["all"],
+    orientation: "portrait",
+    serverCommand: detection.serverCommand,
+    baseUrl: detection.baseUrl,
+    disabledModules: [],
+  };
+}
+
+/** Loads qa/config.json relative to cwd. Returns undefined when the file does not exist. */
+export async function loadProjectConfig(cwd: string): Promise<QaProjectConfig | undefined> {
+  const file = resolve(cwd, QA_CONFIG_PATH);
+  let raw: string;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return undefined;
+    throw configError(`cannot read file: ${errorMessage(error)}`);
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch (error) {
+    throw configError(`invalid JSON: ${errorMessage(error)}`);
+  }
+  if (!isRecord(data)) throw configError("expected a JSON object");
+
+  if (data.schemaVersion !== undefined && data.schemaVersion !== 1) {
+    throw configError(`unsupported schemaVersion ${JSON.stringify(data.schemaVersion)} (expected 1)`);
+  }
+
+  let targetType: TargetType | undefined;
+  if (data.targetType !== undefined) {
+    if (typeof data.targetType !== "string" || !(TARGET_TYPES as readonly string[]).includes(data.targetType)) {
+      throw configError(`"targetType" must be one of: ${TARGET_TYPES.join(", ")}`);
+    }
+    targetType = data.targetType as TargetType;
+  }
+
+  let devices: DeviceSelector[] | undefined;
+  if (data.devices !== undefined) {
+    const rawDevices = readStringArray(data.devices, "devices");
+    if (rawDevices.length === 0) throw configError(`"devices" must contain at least one device selector`);
+    try {
+      devices = parseDeviceSelectors(rawDevices);
+    } catch (error) {
+      throw configError(`"devices": ${errorMessage(error)}`);
+    }
+  }
+
+  let orientation: Orientation | undefined;
+  if (data.orientation !== undefined) {
+    if (typeof data.orientation !== "string" || !(ORIENTATIONS as readonly string[]).includes(data.orientation)) {
+      throw configError(`"orientation" must be one of: ${ORIENTATIONS.join(", ")}`);
+    }
+    orientation = data.orientation as Orientation;
+  }
+
+  const stringField = (field: "serverCommand" | "baseUrl"): string | undefined => {
+    const value = data[field];
+    if (value === undefined) return undefined;
+    if (typeof value !== "string") throw configError(`"${field}" must be a string`);
+    return value.trim();
+  };
+  const serverCommand = stringField("serverCommand");
+  const baseUrl = stringField("baseUrl");
+  if (baseUrl) {
+    let parsedUrl: URL | undefined;
+    try {
+      parsedUrl = new URL(baseUrl);
+    } catch {
+      parsedUrl = undefined;
+    }
+    if (!parsedUrl || (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:")) {
+      throw configError(`"baseUrl" must be a valid http(s) URL, got ${JSON.stringify(baseUrl)}`);
+    }
+  }
+  const disabledModules = data.disabledModules === undefined ? [] : readStringArray(data.disabledModules, "disabledModules");
+
+  return {
+    schemaVersion: 1,
+    ...(targetType !== undefined ? { targetType } : {}),
+    ...(devices !== undefined ? { devices } : {}),
+    ...(orientation !== undefined ? { orientation } : {}),
+    ...(serverCommand !== undefined ? { serverCommand } : {}),
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    disabledModules,
+  };
+}
+
+type MutableOverrides = { -readonly [K in keyof RunOverrides]: RunOverrides[K] };
+
+function splitCsv(value: string | undefined): string[] {
+  if (value === undefined) return [];
+  return [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
+}
+
+/**
+ * Merge precedence: explicit CLI flags > --preset > qa/config.json > plan/built-in defaults.
+ * cliOverrides contains only flags explicitly passed on the command line.
+ */
+export function resolveRunOverrides(
+  cliOverrides: RunOverrides,
+  config: QaProjectConfig | undefined,
+  presetName: RunPresetName | undefined,
+): RunOverrides {
+  const resolved: MutableOverrides = { ...cliOverrides };
+
+  if (config) {
+    if (cliOverrides.target === undefined && cliOverrides.url === undefined && config.targetType !== undefined) {
+      resolved.target = config.targetType;
+    }
+    if (cliOverrides.url === undefined && config.baseUrl) {
+      resolved.baseUrl = config.baseUrl;
+    }
+    if (cliOverrides.url === undefined && config.serverCommand) {
+      resolved.serverCommand = config.serverCommand;
+    }
+    if (cliOverrides.devices === undefined && config.devices && config.devices.length > 0) {
+      resolved.devices = config.devices.join(",");
+    }
+    if (cliOverrides.orientation === undefined && config.orientation !== undefined) {
+      resolved.orientation = config.orientation;
+    }
+    if (cliOverrides.disableModules === undefined && config.disabledModules.length > 0) {
+      resolved.disableModules = config.disabledModules.join(",");
+    }
+  }
+
+  if (presetName) {
+    const preset = RUN_PRESETS[presetName];
+    if (cliOverrides.devices === undefined) resolved.devices = preset.devices;
+    if (cliOverrides.orientation === undefined) resolved.orientation = preset.orientation;
+    if (cliOverrides.matrix === undefined) resolved.matrix = preset.matrix;
+    if (cliOverrides.explore === undefined) {
+      if (preset.explore) resolved.explore = true;
+      else delete resolved.explore;
+    }
+    if (preset.explore && cliOverrides.disableModules === undefined) {
+      // Preset "full" explicitly promises explore, so config defaults must not disable module-explorer.
+      const remaining = splitCsv(resolved.disableModules).filter((id) => id !== "module-explorer");
+      if (remaining.length > 0) resolved.disableModules = remaining.join(",");
+      else delete resolved.disableModules;
+    }
+  }
+
+  // An explicit --explore must win over config-derived disabledModules, unless the user also
+  // explicitly disabled module-explorer via --disable-modules on the same command line.
+  if (cliOverrides.explore === true && cliOverrides.disableModules === undefined) {
+    const remaining = splitCsv(resolved.disableModules).filter((id) => id !== "module-explorer");
+    if (remaining.length > 0) resolved.disableModules = remaining.join(",");
+    else delete resolved.disableModules;
+  }
+
+  return resolved;
+}
+
+/** Finds the default plan: qa/test-plan.json first, then legacy root test-plan.json. */
+export function findDefaultPlanPath(cwd: string): string | undefined {
+  if (existsSync(resolve(cwd, QA_TEST_PLAN_PATH))) return QA_TEST_PLAN_PATH;
+  if (existsSync(resolve(cwd, LEGACY_TEST_PLAN_PATH))) return LEGACY_TEST_PLAN_PATH;
+  return undefined;
+}
+
+async function ensureGitignoreEntry(cwd: string, entry: string): Promise<boolean> {
+  const file = resolve(cwd, ".gitignore");
+  let content = "";
+  try {
+    content = await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw error;
+  }
+  const variants = new Set([entry, entry.replace(/\/+$/, ""), `/${entry}`, `/${entry.replace(/\/+$/, "")}`]);
+  const present = content.split(/\r?\n/).some((line) => variants.has(line.trim()));
+  if (present) return false;
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  let next = content;
+  if (next.length > 0 && !next.endsWith("\n")) next += eol;
+  next += `${entry}${eol}`;
+  await writeFile(file, next, "utf8");
+  return true;
+}
+
+/** Initializes qa/ for the current project: schema, config defaults and .gitignore entry. */
+export async function initProject(cwd: string, options: { force?: boolean } = {}): Promise<InitProjectResult> {
+  const dir = resolve(cwd);
+  const detection = await detectProject(dir);
+  await mkdir(resolve(dir, QA_DIR), { recursive: true });
+  const schemaPath = await writeJsonSchema(resolve(dir, QA_DIR));
+
+  const configFile = resolve(dir, QA_CONFIG_PATH);
+  const configExists = existsSync(configFile);
+  let configWritten = false;
+  if (!configExists || options.force === true) {
+    const config = defaultProjectConfig(detection);
+    await writeFile(configFile, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+    configWritten = true;
+  }
+
+  const gitignoreAdded = await ensureGitignoreEntry(dir, GITIGNORE_RUNS_ENTRY);
+  const existingPlans = [QA_TEST_PLAN_PATH, LEGACY_TEST_PLAN_PATH].filter((rel) => existsSync(resolve(dir, rel)));
+  return {
+    detection,
+    configPath: configFile,
+    configWritten,
+    configExisted: configExists,
+    schemaPath,
+    gitignoreAdded,
+    existingPlans,
+  };
+}

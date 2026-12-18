@@ -7,39 +7,115 @@ import { fileURLToPath } from "node:url";
 import { writeJsonSchema } from "./contracts/exportJsonSchema.js";
 import { TestPlanSchema } from "./contracts/schema.js";
 import { DEFAULT_ARTIFACT_ROOT, RunnerConfigError, runPlan, type RunOverrides } from "./engine/runner.js";
+import {
+  buildPrompt,
+  copyToClipboard,
+  PROMPT_MODES,
+  type PromptMode,
+} from "./prompts.js";
+import {
+  findDefaultPlanPath,
+  initProject,
+  loadProjectConfig,
+  parsePresetName,
+  QA_TEST_PLAN_PATH,
+  resolveRunOverrides,
+  type RunPresetName,
+} from "./projectConfig.js";
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
 const EXIT_CONFIG = 2;
 
-const USAGE = `Usage:
-  qa validate [path]              Validate a test plan (default: test-plan.json)
-  qa export-schema --out <dir>    Write <dir>/schema.json (default dir: qa)
-  qa run [plan] [options]         Run a plan on Playwright devices
-    --plan <path>                 Plan path (default: test-plan.json)
-    --target <type>               vite-pwa | web-url | ios-native | android-native | desktop-app
-    --url <url>                   Target a live web URL (forces web-url unless --target given)
-    --devices <list>              Comma-separated classes/aliases: all, mobile, tablets, desktop, desktop-webkit, ...
-    --orientation <value>         portrait | landscape | both
-    --flow <id>                   Run only one flow id (top-level steps are flow "main")
-    --modules <list>              Plugin/module allowlist (comma-separated)
-    --disable-modules <list>      Plugin/module denylist (wins over --modules)
-    --matrix <strategy>           smoke | pairwise | full (default: smoke)
-    --states <list>               Comma-separated data states (default: matrix.dataStates)
-    --max-combinations <n>        Hard cap for generated combinations (default: 60)
-    --explore                     Enable module-explorer BFS UI exploration
-    --max-depth <n>               Explorer max depth (default: 2)
-    --max-actions <n>             Explorer max actions (default: 25)
-    --max-time-ms <ms>            Explorer time budget in ms (default: 30000)
-    --allow-destructive           Allow explorer to click destructive elements
-    --headed                      Show browser windows
-    --record-all                  Keep video for passing cases too
-    --update-baselines            Overwrite qa/baselines screenshots with current images
-  qa report [options]             Print the latest report.html path and open it in the OS browser
-    --path <file>                 Open a specific report.html (default: qa/.runs/latest/report.html)
-    --run <runId>                 Open qa/.runs/<runId>/report.html
-    --root <dir>                  Artifacts root for lookup (default: qa/.runs)
-    --no-open                     Only print the report path (do not launch a browser)`;
+const USAGE = `qa-runner — кросс-платформенный QA в терминале
+
+Использование:
+  qa <команда> [аргументы] [опции]
+  qa --help
+
+Команды:
+  qa init [--force]
+      Подготовить текущую папку: определить Vite/PWA по package.json и vite.config
+      (иначе режим web-url с подсказкой), создать qa/schema.json и qa/config.json
+      с дефолтами (devices, orientation, serverCommand, baseUrl, disabledModules),
+      добавить qa/.runs/ в .gitignore. Существующий qa/config.json не перезаписывается
+      без --force; test-plan.json не изменяется.
+
+  qa prompt <generate|update|fix> [--copy]
+      Вывести чистый plain-text промт для ИИ с реальными путями к текущей папке
+      и пакету qa-runner. Флаг --copy дополнительно копирует текст в буфер обмена ОС
+      (pbcopy, wl-copy/xclip, clip); при недоступности буфера промт остаётся в stdout.
+        generate   прочитать prompts/GENERATOR.md и qa/schema.json, создать qa/test-plan.json
+        update     инкрементально обновить qa/test-plan.json по git diff
+        fix        разобрать падения из qa/.runs/latest/report.json
+
+  qa validate [path]
+      Проверить план по схеме (по умолчанию qa/test-plan.json, затем test-plan.json).
+
+  qa export-schema [--out <dir>]
+      Записать актуальную JSON-схему в <dir>/schema.json (по умолчанию qa/).
+
+  qa run [plan] [опции]
+      Запустить план (по умолчанию qa/test-plan.json, затем test-plan.json).
+      Без плана и без --url печатает подсказку быстрого старта и выходит с кодом 2.
+      С --url без плана запускает минимальный web-url smoke (goto + checkLayout).
+
+      Пресеты:
+        --preset fast               ios-phone,android-phone; portrait; matrix smoke; без explore
+        --preset full               all; orientation both; matrix pairwise; с explore
+
+      Приоритет: явные флаги > --preset > qa/config.json > план.
+      qa/config.json (если есть) задаёт дефолты: devices, orientation, baseUrl,
+      serverCommand, disabledModules.
+
+      Опции запуска:
+        --plan <path>               Путь к плану
+        --preset <fast|full>        Готовый профиль запуска
+        --target <type>             vite-pwa | web-url | ios-native | android-native | desktop-app
+        --url <url>                 Живой URL (включает web-url и убирает serverCommand)
+        --devices <list>            Классы/алиасы через запятую: all, mobile, tablets, desktop,
+                                    android-phone, ios-phone, ipad, android-tablet, desktop-webkit
+        --orientation <value>       portrait | landscape | both
+        --flow <id>                 Только один flow id (верхнеуровневые steps — flow "main")
+        --modules <list>            Allowlist плагинов/модулей через запятую
+        --disable-modules <list>    Denylist плагинов/модулей (побеждает --modules)
+        --matrix <strategy>         smoke | pairwise | full (по умолчанию smoke)
+        --states <list>             Состояния данных: default, empty, edge, loading, error, offline
+        --max-combinations <n>      Жёсткий лимит комбинаций (по умолчанию 60)
+        --explore                   Включить BFS-обход UI (module-explorer)
+        --max-depth <n>             Глубина обхода (по умолчанию 2)
+        --max-actions <n>           Максимум действий обхода (по умолчанию 25)
+        --max-time-ms <ms>          Бюджет времени обхода в мс (по умолчанию 30000)
+        --allow-destructive         Разрешить обходу нажимать destructive-элементы
+        --headed                    Показывать окна браузера
+        --record-all                Сохранять видео и для успешных кейсов
+        --update-baselines          Перезаписать эталоны qa/baselines текущими скриншотами
+
+  qa report [опции]
+      Напечатать путь report.html и открыть его в браузере ОС.
+        --path <file>               Конкретный report.html (по умолчанию qa/.runs/latest/report.html)
+        --run <runId>               Открыть qa/.runs/<runId>/report.html
+        --root <dir>                Корень артефактов (по умолчанию qa/.runs)
+        --no-open                   Только напечатать путь, не открывать браузер
+
+  qa --help, -h
+      Показать эту справку.
+
+Примеры:
+  qa init
+  qa prompt generate --copy
+  qa validate qa/test-plan.json
+  qa run --preset fast
+  qa run --preset full --max-combinations 120
+  qa run --devices mobile,tablets --orientation both --matrix pairwise
+  qa run --flow login-flow --url https://staging.example.test --headed --record-all
+  qa prompt update
+  qa prompt fix --copy
+  qa report
+  qa report --run <runId> --no-open
+  qa export-schema --out qa/
+
+Коды выхода: 0 — успех, 1 — есть упавшие тесты, 2 — ошибка конфигурации или аргументов.`;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -50,12 +126,106 @@ function displayPath(filePath: string): string {
   return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : filePath;
 }
 
+function joinRelativePath(...parts: string[]): string {
+  return parts
+    .flatMap((part) => part.replace(/\\/g, "/").split("/"))
+    .filter((part) => part && part !== ".")
+    .join("/");
+}
+
+async function initCommand(args: readonly string[]): Promise<number> {
+  let force = false;
+  for (const arg of args) {
+    if (arg === "--force") {
+      force = true;
+    } else if (arg === "-h" || arg === "--help") {
+      console.log("Usage: qa init [--force]\n  Creates qa/schema.json and qa/config.json, adds qa/.runs/ to .gitignore.\n  --force overwrites an existing qa/config.json (test-plan.json is never overwritten).");
+      return EXIT_OK;
+    } else {
+      console.error(`Unknown option for qa init: ${arg}\nUsage: qa init [--force]`);
+      return EXIT_CONFIG;
+    }
+  }
+  const result = await initProject(process.cwd(), { force });
+  const detection = result.detection;
+  console.log(`Тип проекта: ${detection.targetType} (${detection.reason})`);
+  if (detection.targetType === "web-url") {
+    console.log(
+      "Подсказка: Vite/PWA не обнаружен, выбран режим web-url. Укажите baseUrl в qa/config.json или запускайте qa run --url <url>.",
+    );
+  }
+  console.log(`Schema: ${displayPath(result.schemaPath)}`);
+  if (result.configWritten) {
+    const action = result.configExisted ? "overwritten with --force" : "created";
+    console.log(`Config: ${displayPath(result.configPath)} (${action})`);
+  } else {
+    console.log(`Config: ${displayPath(result.configPath)} already exists (preserved; use --force to overwrite)`);
+  }
+  if (result.existingPlans.length > 0) {
+    console.log(`Existing plan preserved: ${result.existingPlans.join(", ")}`);
+  }
+  console.log(
+    result.gitignoreAdded
+      ? ".gitignore: added qa/.runs/"
+      : ".gitignore: qa/.runs/ already present",
+  );
+  console.log("Дальше:");
+  console.log("  1. qa prompt generate --copy");
+  console.log("  2. qa run --preset fast");
+  console.log("  3. qa report");
+  if (detection.targetType === "web-url") {
+    console.log("Для обычного сайта: укажите baseUrl в qa/config.json или запускайте qa run --url <url>.");
+  }
+  return EXIT_OK;
+}
+
+async function promptCommand(args: readonly string[]): Promise<number> {
+  let mode: PromptMode | undefined;
+  let copy = false;
+  for (const arg of args) {
+    if (arg === "--copy") {
+      copy = true;
+    } else if (arg === "-h" || arg === "--help") {
+      console.log("Usage: qa prompt <generate|update|fix> [--copy]");
+      return EXIT_OK;
+    } else if ((PROMPT_MODES as readonly string[]).includes(arg)) {
+      if (mode !== undefined) {
+        console.error(`qa prompt accepts only one mode (got "${mode}" and "${arg}")\nUsage: qa prompt <generate|update|fix> [--copy]`);
+        return EXIT_CONFIG;
+      }
+      mode = arg as PromptMode;
+    } else {
+      console.error(`Unknown argument for qa prompt: ${arg}\nUsage: qa prompt <generate|update|fix> [--copy]`);
+      return EXIT_CONFIG;
+    }
+  }
+  if (!mode) {
+    console.error("Usage: qa prompt <generate|update|fix> [--copy]");
+    return EXIT_CONFIG;
+  }
+  const text = await buildPrompt(mode, { cwd: process.cwd() });
+  process.stdout.write(text);
+  if (copy) {
+    const copied = await copyToClipboard(text);
+    if (copied.ok) {
+      console.error(`Скопировано в буфер обмена (${copied.command}). Промт также выведен в stdout.`);
+    } else {
+      console.error("Буфер обмена недоступен; промт выведен в stdout.");
+    }
+  }
+  return EXIT_OK;
+}
+
 async function validatePlan(args: readonly string[]): Promise<number> {
+  if (args.includes("-h") || args.includes("--help")) {
+    console.log("Usage: qa validate [path]\n  Validates a plan (default: qa/test-plan.json, then test-plan.json).");
+    return EXIT_OK;
+  }
   if (args.length > 1 || args.some((arg) => arg.startsWith("--"))) {
     console.error("Usage: qa validate [path]");
     return EXIT_CONFIG;
   }
-  const filePath = resolve(args[0] ?? "test-plan.json");
+  const filePath = resolve(process.cwd(), args[0] ?? findDefaultPlanPath(process.cwd()) ?? QA_TEST_PLAN_PATH);
   let raw: string;
   try {
     raw = await readFile(filePath, "utf8");
@@ -94,6 +264,10 @@ async function exportSchema(args: readonly string[]): Promise<number> {
   let outDir: string | undefined;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
+    if (arg === "-h" || arg === "--help") {
+      console.log("Usage: qa export-schema [--out <dir>]\n  Writes <dir>/schema.json (default dir: qa).");
+      return EXIT_OK;
+    }
     if (arg === "--out") {
       const value = args[index + 1];
       if (!value) {
@@ -170,6 +344,12 @@ async function reportCommand(args: readonly string[]): Promise<number> {
   let noOpen = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
+    if (arg === "-h" || arg === "--help") {
+      console.log(
+        "Usage: qa report [options]\n  --path <file>   Open a specific report.html (default: qa/.runs/latest/report.html)\n  --run <runId>   Open qa/.runs/<runId>/report.html\n  --root <dir>    Artifacts root for lookup (default: qa/.runs)\n  --no-open       Only print the report path",
+      );
+      return EXIT_OK;
+    }
     if (arg === "--no-open") {
       noOpen = true;
       continue;
@@ -239,6 +419,7 @@ async function reportCommand(args: readonly string[]): Promise<number> {
 
 const RUN_VALUE_FLAGS = new Set([
   "--plan",
+  "--preset",
   "--target",
   "--url",
   "--devices",
@@ -275,53 +456,67 @@ function parseIntegerFlag(flag: string, value: string, min: number): number {
 
 type MutableOverrides = { -readonly [K in keyof RunOverrides]: RunOverrides[K] };
 
+function printRunStartHint(): void {
+  console.error("Config error: план не найден (ожидался qa/test-plan.json или test-plan.json).");
+  console.error("Быстрый старт:");
+  console.error("  1. qa init");
+  console.error("  2. qa prompt generate --copy");
+  console.error("  3. qa run --preset fast");
+  console.error("  4. qa report");
+  console.error("Или разовый прогон без плана: qa run --url https://example.test");
+}
+
 async function runCommand(args: readonly string[]): Promise<number> {
-  const overrides: MutableOverrides = {};
+  const cliOverrides: MutableOverrides = {};
   const positional: string[] = [];
+  let presetName: RunPresetName | undefined;
 
   const setValue = (flag: string, value: string): boolean => {
     switch (flag) {
       case "--plan":
-        overrides.planPath = value;
+        cliOverrides.planPath = value;
+        return true;
+      case "--preset":
+        presetName = parsePresetName(value);
         return true;
       case "--target":
-        overrides.target = value;
+        cliOverrides.target = value;
         return true;
       case "--url":
-        overrides.url = value;
+        cliOverrides.url = value;
         return true;
       case "--devices":
-        overrides.devices = value;
+        cliOverrides.devices = value;
         return true;
       case "--orientation":
-        overrides.orientation = value;
+        cliOverrides.orientation = value;
         return true;
       case "--flow":
-        overrides.flow = value;
+        cliOverrides.flow = value;
         return true;
       case "--modules":
-        overrides.modules = value;
+        cliOverrides.modules = value;
         return true;
       case "--disable-modules":
-        overrides.disableModules = value;
+        cliOverrides.disableModules = value;
         return true;
       case "--matrix":
-        overrides.matrix = value;
+        cliOverrides.matrix = value;
         return true;
       case "--states":
-        overrides.states = value;
+        cliOverrides.states = value;
         return true;
       case "--max-combinations":
-        overrides.maxCombinations = parseIntegerFlag(flag, value, 1);
+        cliOverrides.maxCombinations = parseIntegerFlag(flag, value, 1);
         return true;
       case "--max-depth":
-        overrides.maxDepth = parseIntegerFlag(flag, value, 0);
+        cliOverrides.maxDepth = parseIntegerFlag(flag, value, 0);
         return true;
       case "--max-actions":
-        overrides.maxActions = parseIntegerFlag(flag, value, 0);
+        cliOverrides.maxActions = parseIntegerFlag(flag, value, 0);
         return true;
       case "--max-time-ms":
-        overrides.maxTimeMs = parseIntegerFlag(flag, value, 1);
+        cliOverrides.maxTimeMs = parseIntegerFlag(flag, value, 1);
         return true;
       default:
         return false;
@@ -330,6 +525,10 @@ async function runCommand(args: readonly string[]): Promise<number> {
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
+    if (arg === "-h" || arg === "--help") {
+      console.log(USAGE);
+      return EXIT_OK;
+    }
     if (!arg.startsWith("--")) {
       positional.push(arg);
       continue;
@@ -342,11 +541,11 @@ async function runCommand(args: readonly string[]): Promise<number> {
         console.error(`Flag ${flag} does not take a value\n${USAGE}`);
         return EXIT_CONFIG;
       }
-      if (flag === "--headed") overrides.headed = true;
-      else if (flag === "--record-all") overrides.recordAll = true;
-      else if (flag === "--update-baselines") overrides.updateBaselines = true;
-      else if (flag === "--explore") overrides.explore = true;
-      else if (flag === "--allow-destructive") overrides.allowDestructive = true;
+      if (flag === "--headed") cliOverrides.headed = true;
+      else if (flag === "--record-all") cliOverrides.recordAll = true;
+      else if (flag === "--update-baselines") cliOverrides.updateBaselines = true;
+      else if (flag === "--explore") cliOverrides.explore = true;
+      else if (flag === "--allow-destructive") cliOverrides.allowDestructive = true;
       continue;
     }
     if (!RUN_VALUE_FLAGS.has(flag)) {
@@ -372,11 +571,26 @@ async function runCommand(args: readonly string[]): Promise<number> {
     console.error(`qa run accepts at most one plan path\n${USAGE}`);
     return EXIT_CONFIG;
   }
-  if (positional.length === 1 && overrides.planPath === undefined) {
-    overrides.planPath = positional[0]!;
+  if (positional.length === 1 && cliOverrides.planPath === undefined) {
+    cliOverrides.planPath = positional[0]!;
   }
 
-  const summary = await runPlan(overrides satisfies RunOverrides);
+  const cwd = process.cwd();
+  const config = await loadProjectConfig(cwd);
+  const resolved: MutableOverrides = { ...resolveRunOverrides(cliOverrides, config, presetName) };
+  if (resolved.planPath === undefined) {
+    const defaultPlan = findDefaultPlanPath(cwd);
+    if (defaultPlan) {
+      resolved.planPath = defaultPlan;
+    } else if (resolved.url !== undefined) {
+      resolved.urlOnlyFallback = true;
+    } else {
+      printRunStartHint();
+      return EXIT_CONFIG;
+    }
+  }
+
+  const summary = await runPlan(resolved satisfies RunOverrides);
   const extra = [
     summary.skipped ? `${summary.skipped} skipped` : "",
     summary.notConfigured ? `${summary.notConfigured} not configured` : "",
@@ -412,11 +626,39 @@ async function runCommand(args: readonly string[]): Promise<number> {
   }
   console.log(`Artifacts: ${summary.artifactRoot}/${summary.runId}`);
   const reportModules = summary.report?.modules ?? [];
-  if (reportModules.some((module) => module.id === "reporter-html" && module.enabled)) {
-    console.log(`Report: ${summary.report!.artifactRoot}/latest/report.html`);
+  const htmlEnabled = reportModules.some((module) => module.id === "reporter-html" && module.enabled);
+  const jsonEnabled = reportModules.some((module) => module.id === "reporter-json" && module.enabled);
+  const artifactRootRel = summary.report?.artifactRoot ?? DEFAULT_ARTIFACT_ROOT;
+  const reportHtmlRel = joinRelativePath(artifactRootRel, "latest", "report.html");
+  if (htmlEnabled) {
+    console.log(`Report: ${reportHtmlRel}`);
   }
-  if (reportModules.some((module) => module.id === "reporter-json" && module.enabled)) {
-    console.log(`Report JSON: ${summary.report!.artifactRoot}/latest/report.json`);
+  if (jsonEnabled) {
+    console.log(`Report JSON: ${joinRelativePath(artifactRootRel, "latest", "report.json")}`);
+  }
+
+  console.log("Подсказки:");
+  console.log(`  1. Открыть отчёт: qa report (${reportHtmlRel})`);
+  if (summary.failed > 0) {
+    const failedRun = summary.report?.runs.find((run) => run.status === "failed");
+    let traceCommand = failedRun?.artifacts.traceCommand;
+    if (!traceCommand && failedRun?.artifacts.trace) {
+      traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, failedRun.artifacts.trace)}`;
+    }
+    if (!traceCommand) {
+      const failedCase = summary.cases.find((item) => item.status === "failed" && item.failureDir);
+      if (failedCase?.failureDir) {
+        traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, failedCase.failureDir, "trace.zip")}`;
+      }
+    }
+    if (!traceCommand) {
+      traceCommand = `npx playwright show-trace ${joinRelativePath(artifactRootRel, "latest", "trace.zip")}`;
+    }
+    console.log(`  2. Trace первого падения: ${traceCommand}`);
+    console.log("  3. Разобрать падения с ИИ: qa prompt fix --copy");
+  } else {
+    console.log("  2. Быстрый прогон: qa run --preset fast");
+    console.log("  3. Все команды и флаги: qa --help");
   }
   return summary.exitCode;
 }
@@ -425,6 +667,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const [command, ...args] = argv;
   try {
     switch (command) {
+      case "init":
+        return await initCommand(args);
+      case "prompt":
+        return await promptCommand(args);
       case "validate":
         return await validatePlan(args);
       case "export-schema":

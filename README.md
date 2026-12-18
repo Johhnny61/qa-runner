@@ -1,75 +1,36 @@
 # qa-runner
 
-Модульный CLI для кросс-платформенного QA: матрица устройств/тем/сетей/состояний данных, проверки layout/motion/visual/console-net, BFS-обход UI и самодостаточный отчёт.
+Кросс-платформенный QA в терминале: Playwright-матрица устройств, проверки layout/motion/visual/console-net, BFS-обход UI и самодостаточный отчёт с готовыми промтами для ИИ.
 
 ## Установка
+
+Нужен Node.js >= 20.
 
 ```bash
 npm install
 npm run build
-npx playwright install chromium webkit   # бинарники браузеров для прогонов
-npm link                                  # опционально: команда qa в PATH (или node dist/cli.js)
+npx playwright install chromium webkit
+npm link
 ```
 
-Требуется Node.js >= 20. Схема плана: `qa/schema.json` (`qa export-schema --out qa/`), пример — `fixtures/valid-sample-plan.json`. Инструкция для AI-агента по генерации плана — `prompts/GENERATOR.md`.
+После `npm link` команда `qa` доступна в PATH (альтернатива: `node dist/cli.js ...`).
 
-## Быстрый старт
-
-Vite/PWA (цель `vite-pwa` с `baseUrl` и `serverCommand` в `test-plan.json`):
+## Быстрый старт: цикл из 4 команд
 
 ```bash
-qa validate test-plan.json
-qa run test-plan.json
-qa report
+qa init                      # определить стек, создать qa/config.json и qa/schema.json, настроить .gitignore
+qa prompt generate --copy    # скопировать ИИ промт для генерации qa/test-plan.json
+qa run --preset fast         # быстрый прогон: ios-phone + android-phone, portrait, matrix smoke
+qa report                    # открыть qa/.runs/latest/report.html в браузере
 ```
 
-Любой сайт по URL (Next/React/Vue/prod/staging — цель `web-url`, `serverCommand` не нужен):
+Если ИИ уже создал `qa/test-plan.json`, начните с `qa validate qa/test-plan.json`, затем `qa run --preset fast`.
 
-```bash
-qa run test-plan.json --url https://example.test
-# или только план с target.type="web-url" и baseUrl
-```
+Для обычного сайта без Vite: `qa init` выберет режим `web-url`; укажите `baseUrl` в `qa/config.json` или запускайте `qa run --url https://example.test` (без плана сработает минимальный smoke).
 
-## Устройства
+## Что дальше
 
-5 базовых классов: `android-phone`, `ios-phone`, `desktop`, `ipad`, `android-tablet`; опционально `desktop-webkit` (только явным указанием). Алиасы: `mobile`, `tablets`, `desktop`, `all`.
-
-```bash
-qa run test-plan.json --devices mobile,tablets --orientation both
-```
-
-WebKit в Playwright — не реальный iOS Safari и не реальное железо; ограничения движков всегда показываются в отчёте.
-
-## Модули и флаги
-
-Плагины: `network-guard`, `probe-console-net`, `probe-layout`, `probe-motion`, `probe-visual`, `module-matrix`, `module-explorer`, `reporter-json`, `reporter-html`, `reporter-cloud`.
-
-```bash
-# включить/выключить модули (denylist побеждает; reporter-json/html добавляются автоматически)
-qa run test-plan.json --modules module-explorer,probe-motion
-qa run test-plan.json --disable-modules probe-motion,reporter-html
-
-# видео, матрица, обход
-qa run test-plan.json --record-all                 # видео и для успешных кейсов (падения пишутся всегда)
-qa run test-plan.json --matrix pairwise --states default,empty,error --max-combinations 40
-qa run test-plan.json --explore --max-depth 2 --max-actions 25 --max-time-ms 30000 --allow-destructive
-qa run test-plan.json --flow login-flow --update-baselines --headed
-```
-
-`--matrix`: `smoke` (по умолчанию), `pairwise`, `full`. `--explore` включает BFS-обход интерфейса (`module-explorer`, по умолчанию выключен). `qa run` печатает пути отчётов; при ошибке конфига код выхода 2, при падении тестов — 1.
-
-## Отчёты
-
-`qa/.runs/latest/report.html` и `report.json` (плюс `index.json` и копии в `qa/.runs/<runId>/`). HTML — один статический файл без CDN и внешних скриптов: сводка, ограничения движков, модули, фильтры матрицы (устройство/ориентация/тема/данные/статус), SVG-график `frameDeltas` с порогом, visual diff «Эталон/Новый/Diff», explorer-карта, видео/`failure.png`/логи/`blockedExternal`/точная команда `npx playwright show-trace` для `trace.zip`. Все пути в отчёте относительные.
-
-```bash
-qa report                 # печатает путь report.html и пытается открыть его в браузере ОС
-qa report --no-open       # только путь
-qa report --run <runId>   # конкретный прогон
-```
-
-## Точки расширения
-
-- Нативные приложения: `target.type` `ios-native`, `android-native`, `desktop-app` уже в схеме; будущие драйверы (`driver-ios-sim`, `driver-appium`, `driver-maestro`) реализуют контракт `DeviceDriver` (`src/drivers/types.ts`) и регистрируются в `src/targets/index.ts`.
-- Новые проверки/модули/репортёры — плагины `QaPlugin` (`kind`: `guard|probe|module|reporter`) в `src/plugins/index.ts`.
-- Будущая подписка/облако: заглушка `reporter-cloud` (`defaultEnabled: false`) готовит payload локально и ничего не отправляет; проверяет `entitlement.cloudUpload` (`src/core/entitlement.ts`) и `QA_CLOUD_ENDPOINT`. Включение: `--modules reporter-cloud`.
+- Подробное руководство: [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — первый запуск, Vite/PWA и `--url`, пресеты и все флаги, `config.json`, матрица и ограничения движков, разбор `report.html` и `trace.zip`, работа с ИИ, частые проблемы и карта расширений.
+- Инструкция для ИИ-генератора плана: [prompts/GENERATOR.md](prompts/GENERATOR.md).
+- Инструкция по исправлению падений: [prompts/FIX_BUGS.md](prompts/FIX_BUGS.md).
+- Справка по командам и примерам: `qa --help`.

@@ -62,6 +62,85 @@ function artifactHref(reportDir: string, key: unknown, _artifactRoot: string): s
   return encodeRelativePath(rel);
 }
 
+function projectRelativeArtifact(report: QaReport, key: unknown): string | undefined {
+  const clean = cleanStoreKey(key);
+  if (!clean) return undefined;
+  const root = cleanRelativeDir(report.artifactRoot, ".");
+  return root === "." ? clean : `${root}/${clean}`;
+}
+
+/** Ready-to-copy plain-text prompt attached to every failed run in the HTML report. */
+export function buildCopyForAiPrompt(run: ReportRun, report: QaReport): string {
+  const factors = [
+    run.reducedMotion ? `reducedMotion=${run.reducedMotion}` : "",
+    run.network ? `network=${run.network}` : "",
+    run.cpuThrottle !== undefined ? `cpuThrottle=${run.cpuThrottle}` : "",
+    run.locale ? `locale=${run.locale}` : "",
+    run.timezone ? `timezone=${run.timezone}` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const lines = [
+    "Исправь падение теста qa-runner.",
+    "",
+    `Тест: ${run.label}`,
+    `Flow: ${run.flowId}`,
+    `Устройство: ${run.device}`,
+    `Ориентация: ${run.orientation}`,
+    `Тема: ${run.colorScheme}`,
+    `Состояние данных: ${run.dataState}`,
+  ];
+  if (factors) lines.push(`Параметры: ${factors}`);
+  lines.push(`Ошибка: ${run.error ?? run.reason ?? "не указана"}`);
+  lines.push(`Отчёт: ${projectRelativeArtifact(report, "latest/report.json") ?? "latest/report.json"}`);
+  lines.push(`Видео: ${projectRelativeArtifact(report, run.artifacts.video) ?? "нет"}`);
+  lines.push(`Скриншот: ${projectRelativeArtifact(report, run.artifacts.failureScreenshot) ?? "нет"}`);
+  lines.push(`Trace: ${projectRelativeArtifact(report, run.artifacts.trace) ?? "нет"}`);
+  lines.push(`Команда проверки: qa run --flow ${run.flowId} --devices ${run.device} --orientation ${run.orientation}`);
+  return lines.join("\n");
+}
+
+function renderHowToRead(report: QaReport): string {
+  const statuses: Array<[string, string]> = [
+    ["passed", "все шаги и проверки прошли"],
+    ["failed", "есть падение шага, проверки или диагностики; смотрите видео, failure.png, логи и trace.zip"],
+    ["warn", "шаги прошли, но есть некритичные предупреждения (например, слишком маленький touch-target)"],
+    ["skipped", "комбинация не запускалась (например, cpuThrottle=4 в WebKit без CDP)"],
+    ["not_configured", "состояние данных не описано в test-plan.json: нет подходящих mockRoutes или setStorage"],
+  ];
+  const statusItems = statuses
+    .map(([status, meaning]) => `<li>${badge(status)} — ${escapeHtml(meaning)}</li>`)
+    .join("");
+  const commands: Array<[string, string]> = [
+    ["qa run --preset fast", "быстрый прогон основных сценариев"],
+    ["qa report", "открыть свежий report.html в браузере"],
+    ["qa prompt fix --copy", "скопировать готовый промт для ИИ по падениям"],
+  ];
+  const commandItems = commands
+    .map(([command, meaning]) => `<li><code>${escapeHtml(command)}</code> — ${escapeHtml(meaning)}</li>`)
+    .join("");
+  return `
+  <details class="card help-card" id="how-to-read">
+    <summary>Как читать отчет</summary>
+    <div class="help-body">
+      <h3>Легенда статусов</h3>
+      <ul class="legend-list">${statusItems}</ul>
+      <h3>Что такое blockedExternal</h3>
+      <p>blockedExternal — это внешние запросы, которые перехватил и заблокировал network-guard, чтобы прогон не обращался к реальным внешним сервисам и базам данных. Если приложению действительно нужен внешний хост, добавьте его в allowHosts осознанно или опишите ответ через mockRoutes в test-plan.json.</p>
+      <h3>Ограничения WebKit</h3>
+      <p>${escapeHtml(WEBKIT_LIMITATION_RU)}</p>
+      <p class="small muted">WebKit в Playwright — эмуляция, а не реальный iOS Safari; критичные сценарии проверяйте на реальных устройствах.</p>
+      ${
+        report.engineLimitations.length > 0
+          ? `<p class="small muted">Ограничения этого прогона: ${escapeHtml(report.engineLimitations.join(" "))}</p>`
+          : ""
+      }
+      <h3>3 главные команды</h3>
+      <ol class="command-list">${commandItems}</ol>
+    </div>
+  </details>`;
+}
+
 function baselineHref(reportDir: string, key: unknown, artifactRoot: string): string {
   const clean = cleanStoreKey(key);
   if (!clean) return "";
@@ -526,8 +605,9 @@ function renderSteps(steps: readonly ReportStep[], report: QaReport, reportDir: 
   </div>`;
 }
 
-function renderFailureDetails(run: ReportRun, report: QaReport, reportDir: string): string {
+function renderFailureDetails(run: ReportRun, index: number, report: QaReport, reportDir: string): string {
   const artifacts = run.artifacts;
+  const aiPrompt = buildCopyForAiPrompt(run, report);
   const failureHref = artifacts.failureScreenshot
     ? artifactHref(reportDir, artifacts.failureScreenshot, report.artifactRoot)
     : "";
@@ -561,6 +641,7 @@ function renderFailureDetails(run: ReportRun, report: QaReport, reportDir: strin
     (artifacts.trace ? `npx playwright show-trace ${report.artifactRoot === "." ? "" : `${report.artifactRoot}/`}${artifacts.trace}` : "");
   return `
   <div class="failure-box">
+    <textarea id="ai-prompt-${index + 1}" class="ai-prompt-source" hidden readonly aria-hidden="true">${escapeHtml(aiPrompt)}</textarea>
     <h3>Артефакты падения</h3>
     <div class="media-grid">
       ${
@@ -632,7 +713,14 @@ function renderRun(run: ReportRun, index: number, report: QaReport, reportDir: s
     .join(" · ");
   return `
   <article class="card run-card run-${escapeHtml(run.status)}" id="run-${index + 1}">
-    <h3><code>${escapeHtml(run.label)}</code> ${badge(run.status)}</h3>
+    <h3 class="run-heading">
+      <span><code>${escapeHtml(run.label)}</code> ${badge(run.status)}</span>
+      ${
+        run.status === "failed"
+          ? `<button type="button" class="copy-ai-button" data-copy-ai-target="ai-prompt-${index + 1}">Скопировать для ИИ</button>`
+          : ""
+      }
+    </h3>
     <p class="small muted">${escapeHtml(factors)}</p>
     ${run.error ? `<div class="alert">Ошибка: ${escapeHtml(run.error)}</div>` : ""}
     ${!run.error && run.reason ? `<div class="alert">Причина: ${escapeHtml(run.reason)}</div>` : ""}
@@ -642,7 +730,7 @@ function renderRun(run: ReportRun, index: number, report: QaReport, reportDir: s
     ${renderSteps(run.steps, report, reportDir)}
     ${run.motion.map((motion) => renderMotionBlock(motion, report, reportDir)).join("")}
     ${run.visualDiffs.map((diff) => renderVisualDiffBlock(diff, report, reportDir)).join("")}
-    ${run.status === "failed" ? renderFailureDetails(run, report, reportDir) : ""}
+    ${run.status === "failed" ? renderFailureDetails(run, index, report, reportDir) : ""}
   </article>`;
 }
 
@@ -720,6 +808,15 @@ export function renderHtmlReport(report: QaReport, options: HtmlRenderOptions = 
     .trace-box { margin-top:10px; } .command { background:#162033; color:#e7edf9; padding:9px 11px; border-radius:8px; overflow-x:auto; font-size:12px; }
     .run-card { border-left:5px solid var(--border); } .run-failed { border-left-color:var(--bad); } .run-warn { border-left-color:#d9a514; }
     .run-passed { border-left-color:var(--ok); } .run-skipped, .run-not_configured { border-left-color:#9aa7bd; }
+    .help-card { padding:0; }
+    .help-card summary { cursor:pointer; padding:14px 20px; font-weight:700; font-size:17px; }
+    .help-body { padding:0 20px 16px; }
+    .help-body h3 { margin-top:12px; }
+    .legend-list, .command-list { margin:6px 0; padding-left:22px; }
+    .run-heading { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+    .copy-ai-button { background:#eef2fa; border-color:#b9c6e4; font-size:13px; font-weight:600; }
+    .copy-ai-button:hover { background:#e2e9f8; }
+    .ai-prompt-source { position:fixed; left:-9999px; top:0; width:1px; height:1px; opacity:0; pointer-events:none; }
     footer { text-align:center; color:var(--muted); font-size:12px; padding:8px 0 24px; }
     @media (max-width:900px) { .two-col { grid-template-columns:1fr; } }
   `;
@@ -768,6 +865,42 @@ export function renderHtmlReport(report: QaReport, options: HtmlRenderOptions = 
         });
       });
     });
+    Array.prototype.slice.call(document.querySelectorAll('button[data-copy-ai-target]')).forEach(function (button) {
+      var originalLabel = button.textContent || '';
+      var resetTimer;
+      function showResult(ok) {
+        button.textContent = ok ? 'Скопировано' : 'Не удалось скопировать';
+        if (resetTimer) clearTimeout(resetTimer);
+        resetTimer = setTimeout(function () { button.textContent = originalLabel; }, 1800);
+      }
+      function fallbackCopy(source, text) {
+        var wasHidden = source.hidden;
+        try {
+          source.hidden = false;
+          source.focus();
+          source.select();
+          source.setSelectionRange(0, text.length);
+          var ok = document.execCommand('copy');
+          source.hidden = wasHidden;
+          source.blur();
+          showResult(!!ok);
+        } catch (error) {
+          source.hidden = wasHidden;
+          showResult(false);
+        }
+      }
+      button.addEventListener('click', function () {
+        var targetId = button.getAttribute('data-copy-ai-target');
+        var source = targetId ? document.getElementById(targetId) : null;
+        if (!source) { showResult(false); return; }
+        var text = source.value || source.textContent || '';
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(text).then(function () { showResult(true); }, function () { fallbackCopy(source, text); });
+        } else {
+          fallbackCopy(source, text);
+        }
+      });
+    });
   })();
   `;
 
@@ -785,6 +918,7 @@ export function renderHtmlReport(report: QaReport, options: HtmlRenderOptions = 
   <div class="muted">runId: ${escapeHtml(report.runId)} · schemaVersion: ${escapeHtml(report.schemaVersion)} · ${escapeHtml(report.startedAt)}</div>
 </header>
 <main>
+  ${renderHowToRead(report)}
   ${renderSummary(report)}
   ${renderLimitations(report)}
   ${renderUsageAndModules(report)}
