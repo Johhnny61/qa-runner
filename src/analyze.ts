@@ -1,17 +1,34 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { PlaywrightStorageStateSchema, TestPlanSchema } from "./contracts/schema.js";
+import { chromium } from "playwright";
+import {
+  PlaywrightStorageStateSchema,
+  TestPlanSchema,
+  assertAuthEndpointAllowed,
+  isLocalAuthHostname,
+  resolveAuthEndpointUrl,
+} from "./contracts/schema.js";
 import { RunnerConfigError } from "./engine/runner.js";
 import { createUi, truncateAnsi, type Ui } from "./ui.js";
 
 export const ANALYZE_DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
-export const AUTH_MODES = ["off", "auto", "mock-session", "storage-state"] as const;
+export const AUTH_MODES = [
+  "off",
+  "auto",
+  "mock-session",
+  "storage-state",
+  "dev-bypass",
+  "staging-seed",
+  "manual-telegram",
+] as const;
 export type AuthMode = (typeof AUTH_MODES)[number];
 export const ANALYZE_DEFAULT_AUTH_MODE: AuthMode = "off";
+export const AUTH_STORAGE_STATE_REL = "qa/.auth/storage-state.json";
+export const AUTH_MANUAL_DEFAULT_TIMEOUT_MS = 180_000;
 export const ANALYZE_DEFAULT_CONCURRENCY = 2;
 export const ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS = 2;
 /** 0 disables the per-worker time limit: opencode runs until it exits or fails. */
@@ -26,7 +43,10 @@ const PROGRESS_HEARTBEAT_MS = 15_000;
 const TMP_REL = "qa/.tmp";
 const AUTH_DIR_REL = "qa/.auth";
 const AUTH_MOCK_SESSION_REL = "qa/.auth/mock-session.json";
-const AUTH_STORAGE_STATE_REL = "qa/.auth/storage-state.json";
+const AUTH_DEV_BYPASS_JSON_REL = "qa/.auth/dev-bypass.json";
+const AUTH_DEV_BYPASS_MD_REL = "qa/.auth/dev-bypass.md";
+const AUTH_STAGING_SEED_REL = "qa/.auth/staging-seed.json";
+const GITIGNORE_AUTH_ENTRIES = ["qa/.tmp/", "qa/.auth/", "qa/.auth-state.json", "qa/auth-state.json"] as const;
 const SCHEMA_REL = "qa/schema.json";
 const PLAN_REL = "qa/test-plan.json";
 const MAX_OUTPUT_CHARS = 200_000;
@@ -64,8 +84,35 @@ export interface AnalyzeOptions {
   installOpencode?: boolean;
   noInteractive?: boolean;
   authMode?: AuthMode;
+  authSeedUrl?: string;
+  authResetUrl?: string;
+  authAllowExternal?: boolean;
+  authUrl?: string;
+  authTelegramSelector?: string;
+  authConfirmSelector?: string;
+  authTimeoutMs?: number;
   onProgress?: (message: string) => void;
   onStatus?: (message: string) => void;
+}
+
+export interface ManualAuthOptions {
+  cwd?: string;
+  url?: string;
+  planPath?: string;
+  telegramSelector?: string;
+  confirmSelector?: string;
+  timeoutMs?: number;
+  attach?: boolean;
+  noInteractive?: boolean;
+}
+
+export interface ManualAuthResult {
+  readonly storageStatePath: string;
+  readonly storageStateRel: string;
+  readonly url: string;
+  readonly cookies: number;
+  readonly origins: number;
+  readonly planUpdated?: string;
 }
 
 export type OpencodeAvailabilityStatus = "found" | "installed" | "missing";
@@ -192,6 +239,57 @@ export function parseAuthMode(value: string): AuthMode {
   );
 }
 
+export function parseAuthEndpointOption(flag: string, value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 2048) {
+    throw new RunnerConfigError(`Invalid value for ${flag}: expected an http(s) URL or /path (max 2048 chars)`);
+  }
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//")) {
+      throw new RunnerConfigError(
+        `Invalid value for ${flag}: protocol-relative URLs are not allowed; use an http(s) URL or /path`,
+      );
+    }
+    if (/\s/.test(trimmed)) throw new RunnerConfigError(`Invalid value for ${flag}: URL must not contain whitespace`);
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("protocol");
+    }
+  } catch {
+    throw new RunnerConfigError(
+      `Invalid value for ${flag}: "${trimmed}" (expected http(s) URL or /path)`,
+    );
+  }
+  return trimmed;
+}
+
+export function parseAuthUrlOption(flag: string, value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 2048 || /\s/.test(trimmed)) {
+    throw new RunnerConfigError(`Invalid value for ${flag}: expected an http(s) URL (max 2048 chars)`);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("protocol");
+    }
+  } catch {
+    throw new RunnerConfigError(`Invalid value for ${flag}: "${trimmed}" (expected http(s) URL)`);
+  }
+  return trimmed;
+}
+
+export function parseSelectorOption(flag: string, value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 1000 || /[\r\n]/.test(trimmed)) {
+    throw new RunnerConfigError(`Invalid value for ${flag}: expected a non-empty CSS selector (max 1000 chars)`);
+  }
+  return trimmed;
+}
+
 export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
   const options: AnalyzeOptions = {
     model: ANALYZE_DEFAULT_MODEL,
@@ -229,6 +327,14 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
       options.installOpencode = true;
       continue;
     }
+    if (arg === "--auth-allow-external") {
+      options.authAllowExternal = true;
+      continue;
+    }
+    if (arg === "--manual-auth") {
+      options.authMode = "manual-telegram";
+      continue;
+    }
     const equals = arg.indexOf("=");
     const flag = arg.startsWith("--") && equals >= 0 ? arg.slice(0, equals) : arg;
     const inlineValue = arg.startsWith("--") && equals >= 0 ? arg.slice(equals + 1) : undefined;
@@ -237,7 +343,13 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
       flag === "--concurrency" ||
       flag === "--max-fix-attempts" ||
       flag === "--task-timeout-ms" ||
-      flag === "--auth-mode"
+      flag === "--auth-mode" ||
+      flag === "--auth-seed-url" ||
+      flag === "--auth-reset-url" ||
+      flag === "--auth-url" ||
+      flag === "--auth-telegram-selector" ||
+      flag === "--auth-confirm-selector" ||
+      flag === "--auth-timeout-ms"
     ) {
       let value = inlineValue;
       if (value === undefined) {
@@ -260,6 +372,18 @@ export function parseAnalyzeArgs(args: readonly string[]): ParsedAnalyzeArgs {
         options.maxFixAttempts = parsePositiveInteger(flag, value, 0);
       } else if (flag === "--auth-mode") {
         options.authMode = parseAuthMode(value);
+      } else if (flag === "--auth-seed-url") {
+        options.authSeedUrl = parseAuthEndpointOption(flag, value);
+      } else if (flag === "--auth-reset-url") {
+        options.authResetUrl = parseAuthEndpointOption(flag, value);
+      } else if (flag === "--auth-url") {
+        options.authUrl = parseAuthUrlOption(flag, value);
+      } else if (flag === "--auth-telegram-selector") {
+        options.authTelegramSelector = parseSelectorOption(flag, value);
+      } else if (flag === "--auth-confirm-selector") {
+        options.authConfirmSelector = parseSelectorOption(flag, value);
+      } else if (flag === "--auth-timeout-ms") {
+        options.authTimeoutMs = parsePositiveInteger(flag, value, 1000);
       } else {
         options.timeoutMs = parsePositiveInteger(flag, value, 0);
       }
@@ -961,9 +1085,26 @@ function buildTaskDefinitions(
     '  "recommendedMode": "mock-session | storage-state",',
     '  "mockRoutes": [{"url": "/api/auth/session", "method": "GET", "status": 200, "body": {"authenticated": true, "user": {"id": "qa-mock-user", "email": "qa-mock@example.test"}, "token": "qa-mock-session-token-not-a-secret"}}],',
     '  "seed": {"localStorage": {"authToken": "qa-mock-session-token-not-a-secret"}, "sessionStorage": {}, "cookies": [{"name": "session", "value": "qa-mock-session-not-a-secret", "path": "/"}]},',
+    '  "devBypass": {"envFlag": "QA_DEV_BYPASS", "storageKey": "qa.devBypass", "file": "middleware/guard file", "notes": "how to gate by DEV + localhost only"},',
+    '  "staging": {"seedEndpoint": "/api/qa/seed", "resetEndpoint": "/api/qa/reset"},',
     '  "notes": "short notes"',
     "}",
     "Include exact storage/cookie key names found in code, synthetic seed values for them, and mockRoutes for the auth API endpoints so E2E can run without a real backend or OAuth.",
+    ...(authMode === "dev-bypass"
+      ? [
+          "Strategy dev-bypass: propose ONLY a local development bypass gated by DEV/NODE_ENV=development AND hostname localhost/127.0.0.1/::1, disabled in production builds; fill devBypass with the exact guard file and flag names. Do not modify project files: the runner only writes a scaffold under qa/.auth/.",
+        ]
+      : []),
+    ...(authMode === "staging-seed"
+      ? [
+          "Strategy staging-seed: identify auth seeds/keys/routes for an isolated staging stand; seed/reset endpoints are configured explicitly by the user (never invent production endpoints and never call them from this analysis task).",
+        ]
+      : []),
+    ...(authMode === "manual-telegram"
+      ? [
+          "Strategy manual-telegram: the user will authenticate manually in a headed browser (e.g. Telegram login button) and save Playwright storageState. Do NOT read or copy values from qa/.auth/storage-state.json or any secrets; only inspect source code for guards/routes/storage keys.",
+        ]
+      : []),
     "After writing the file, reply with a one-line confirmation only.",
   ].join("\n");
 
@@ -1968,8 +2109,6 @@ function normalizeStackPayload(payload: unknown): JsonObject {
   return { ...root, ...(Object.keys(nested).length > 0 ? nested : {}) };
 }
 
-type AuthEffectiveMode = "mock-session" | "storage-state";
-
 interface NormalizedAuthPayload {
   readonly detected: boolean;
   readonly authGuards: string[];
@@ -1985,6 +2124,8 @@ interface NormalizedAuthPayload {
     cookies: JsonObject[];
   };
   readonly recommendedMode?: AuthEffectiveMode;
+  readonly devBypass: { envFlag: string; storageKey: string };
+  readonly staging: { seedEndpoint?: string; resetEndpoint?: string };
   readonly notes?: string;
 }
 
@@ -1996,6 +2137,18 @@ interface PreparedAuthPlan {
   readonly storageStatePath?: string;
   readonly generatedFiles: string[];
   readonly summary: string;
+}
+
+type AuthEffectiveMode =
+  | "mock-session"
+  | "storage-state"
+  | "dev-bypass"
+  | "staging-seed";
+
+interface PrepareAuthOptions {
+  readonly seedUrl?: string;
+  readonly resetUrl?: string;
+  readonly allowExternal?: boolean;
 }
 
 function safeSyntheticValue(key: string): string {
@@ -2252,11 +2405,29 @@ function normalizeAuthPayload(payload: unknown): NormalizedAuthPayload {
 
   const rawRecommended = root.recommendedMode ?? root.recommendedAuthMode;
   const recommendedMode: AuthEffectiveMode | undefined =
-    rawRecommended === "storage-state"
-      ? "storage-state"
-      : rawRecommended === "mock-session"
-        ? "mock-session"
-        : undefined;
+    rawRecommended === "storage-state" || rawRecommended === "mock-session"
+      ? rawRecommended
+      : undefined;
+  const rawDevBypass = isObject(root.devBypass) ? root.devBypass : {};
+  const rawEnvFlag = truncateString(rawDevBypass.envFlag ?? rawEnvFlagValue(root), 128);
+  const rawStorageKey = truncateString(rawDevBypass.storageKey ?? rawDevBypass.key, 256);
+  const devBypass = {
+    envFlag:
+      rawEnvFlag !== undefined && /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(rawEnvFlag)
+        ? rawEnvFlag
+        : "QA_DEV_BYPASS",
+    storageKey:
+      rawStorageKey !== undefined && /^[A-Za-z0-9_.:-]{1,256}$/.test(rawStorageKey)
+        ? rawStorageKey
+        : "qa.devBypass",
+  };
+  const rawStaging = isObject(root.staging) ? root.staging : {};
+  const stagingSeed = truncateString(rawStaging.seedEndpoint ?? rawStaging.seedUrl, 2048);
+  const stagingReset = truncateString(rawStaging.resetEndpoint ?? rawStaging.resetUrl, 2048);
+  const staging = {
+    ...(stagingSeed !== undefined ? { seedEndpoint: stagingSeed } : {}),
+    ...(stagingReset !== undefined ? { resetEndpoint: stagingReset } : {}),
+  };
   const notes = truncateString(root.notes, 1000);
 
   return {
@@ -2270,8 +2441,14 @@ function normalizeAuthPayload(payload: unknown): NormalizedAuthPayload {
     mockRoutes,
     seed: { localStorage, sessionStorage, cookies },
     ...(recommendedMode !== undefined ? { recommendedMode } : {}),
+    devBypass,
+    staging,
     ...(notes !== undefined ? { notes } : {}),
   };
+}
+
+function rawEnvFlagValue(root: JsonObject): unknown {
+  return root.envFlag ?? root.devBypassEnv ?? undefined;
 }
 
 function parseBaseUrlParts(baseUrl: string): { origin: string; hostname: string; secure: boolean } {
@@ -2325,7 +2502,7 @@ function buildStorageState(auth: NormalizedAuthPayload, baseUrl: string): JsonOb
   };
 }
 
-async function ensureGitignoreEntries(cwd: string, entries: readonly string[]): Promise<void> {
+export async function ensureGitignoreEntries(cwd: string, entries: readonly string[]): Promise<void> {
   const ignorePath = resolve(cwd, ".gitignore");
   let current = "";
   try {
@@ -2345,35 +2522,147 @@ async function ensureGitignoreEntries(cwd: string, entries: readonly string[]): 
   await writeFile(ignorePath, `${current}${prefix}${missing.join("\n")}\n`, "utf8");
 }
 
+function formatErrorDetails(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function validateStorageStateFile(cwd: string, relPath: string): { cookies: number; origins: number } {
+  const targetPath = resolve(cwd, relPath);
+  if (!existsSync(targetPath)) {
+    throw new RunnerConfigError(
+      `Manual auth storage state not found: ${relPath}. Run "qa auth --manual" (or select manual-telegram in the qa analyze wizard) first.`,
+    );
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(targetPath, "utf8");
+  } catch (error) {
+    throw new RunnerConfigError(`Cannot read ${relPath}: ${formatErrorDetails(error)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new RunnerConfigError(`Invalid JSON in ${relPath}: ${formatErrorDetails(error)}`);
+  }
+  const validated = PlaywrightStorageStateSchema.safeParse(parsed);
+  if (!validated.success) {
+    const details = validated.error.issues
+      .slice(0, 5)
+      .map((issue) => `${issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)"}: ${issue.message}`)
+      .join("; ");
+    throw new RunnerConfigError(`Invalid storageState schema in ${relPath}: ${details}`);
+  }
+  const localStorageCount = validated.data.origins.reduce(
+    (sum, origin) => sum + (origin.localStorage?.length ?? 0),
+    0,
+  );
+  return { cookies: validated.data.cookies.length, origins: localStorageCount };
+}
+
+function buildDevBypassReadme(input: {
+  readonly baseUrl: string;
+  readonly envFlag: string;
+  readonly storageKey: string;
+  readonly authGuards: readonly string[];
+  readonly notes?: string;
+}): string {
+  const guards =
+    input.authGuards.length > 0
+      ? input.authGuards.map((guard) => `- ${guard}`).join("\n")
+      : "- (auth-guard не найден в коде; проверьте middleware/router guards вручную)";
+  return [
+    "# qa-runner dev-bypass scaffold (только локальная разработка)",
+    "",
+    "Этот файл — заготовка, а НЕ готовая прод-функция. qa-runner не менял код проекта.",
+    "Обход должен работать ТОЛЬКО при DEV/NODE_ENV=development И только на localhost/127.0.0.1/::1,",
+    "быть выключен по умолчанию и быть недоступен в production-сборке.",
+    "",
+    `- baseUrl: ${input.baseUrl}`,
+    `- env flag: ${input.envFlag}=1`,
+    `- synthetic storage key: ${input.storageKey}=qa-mock-dev-bypass`,
+    "- запрещённые хосты: любой не-localhost домен (включая staging/prod)",
+    "",
+    "Найденные auth-guard/middleware:",
+    guards,
+    ...(input.notes !== undefined ? ["", `Заметки анализа: ${input.notes}`] : []),
+    "",
+    "Пример клиентской проверки (Vite):",
+    "```ts",
+    "const isLocalHost =",
+    '  ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);',
+    "export const isQaDevBypass =",
+    "  import.meta.env.DEV === true && isLocalHost &&",
+    `  localStorage.getItem(${JSON.stringify(input.storageKey)}) === "qa-mock-dev-bypass";`,
+    "```",
+    "",
+    "Пример серверной проверки (Node/Next middleware):",
+    "```ts",
+    'if (process.env.NODE_ENV === "production") return next();',
+    `const enabled = process.env.NODE_ENV === "development" && process.env.${input.envFlag} === "1";`,
+    "// Проверяйте host запроса: только localhost/127.0.0.1/::1.",
+    "```",
+    "",
+    "Не коммитьте реальные токены/пароли и не включайте этот обход в prod-сборку.",
+    "",
+  ].join("\n");
+}
+
 async function prepareAuthPlan(
   cwd: string,
   requestedMode: AuthMode,
   payload: unknown,
   baseUrl: string,
+  authOptions: PrepareAuthOptions = {},
 ): Promise<PreparedAuthPlan> {
   const auth = normalizeAuthPayload(payload);
   const effectiveMode: AuthEffectiveMode =
     requestedMode === "auto"
       ? auth.recommendedMode ?? "mock-session"
-      : requestedMode === "storage-state"
+      : requestedMode === "storage-state" || requestedMode === "manual-telegram"
         ? "storage-state"
-        : "mock-session";
+        : requestedMode === "dev-bypass"
+          ? "dev-bypass"
+          : requestedMode === "staging-seed"
+            ? "staging-seed"
+            : "mock-session";
 
-  const targetAuth: JsonObject = { mode: effectiveMode, seed: auth.seed };
-  if (auth.mockRoutes.length > 0) targetAuth.mockRoutes = auth.mockRoutes;
-  if (auth.authGuards.length > 0) targetAuth.authGuards = auth.authGuards;
-  if (auth.storageKeys.length > 0) targetAuth.storageKeys = auth.storageKeys;
-  if (auth.cookieNames.length > 0) targetAuth.cookieNames = auth.cookieNames;
-  if (auth.authRoutes.length > 0) targetAuth.authRoutes = auth.authRoutes;
-  if (auth.protectedRoutes.length > 0) targetAuth.protectedRoutes = auth.protectedRoutes;
-  if (auth.loginRoute !== undefined) targetAuth.loginRoute = auth.loginRoute;
+  const targetAuth: JsonObject = { mode: effectiveMode };
+  const hasMetadata =
+    auth.authGuards.length > 0 ||
+    auth.storageKeys.length > 0 ||
+    auth.cookieNames.length > 0 ||
+    auth.authRoutes.length > 0 ||
+    auth.protectedRoutes.length > 0 ||
+    auth.loginRoute !== undefined;
+  const addMetadata = (target: JsonObject): void => {
+    if (auth.mockRoutes.length > 0) target.mockRoutes = auth.mockRoutes;
+    if (auth.authGuards.length > 0) target.authGuards = auth.authGuards;
+    if (auth.storageKeys.length > 0) target.storageKeys = auth.storageKeys;
+    if (auth.cookieNames.length > 0) target.cookieNames = auth.cookieNames;
+    if (auth.authRoutes.length > 0) target.authRoutes = auth.authRoutes;
+    if (auth.protectedRoutes.length > 0) target.protectedRoutes = auth.protectedRoutes;
+    if (auth.loginRoute !== undefined) target.loginRoute = auth.loginRoute;
+  };
 
   const authDir = resolve(cwd, AUTH_DIR_REL);
   await mkdir(authDir, { recursive: true });
   const generatedFiles: string[] = [];
   let storageStatePath: string | undefined;
+  let effectiveMockRoutes = auth.mockRoutes;
+  let summaryMode = effectiveMode;
+  let stagingSummary = "";
+  let devBypassSummary = "";
+  let manualSummary = "";
 
-  if (effectiveMode === "storage-state") {
+  if (requestedMode === "manual-telegram") {
+    const state = validateStorageStateFile(cwd, AUTH_STORAGE_STATE_REL);
+    targetAuth.mode = "storage-state";
+    targetAuth.storageStatePath = AUTH_STORAGE_STATE_REL;
+    addMetadata(targetAuth);
+    storageStatePath = AUTH_STORAGE_STATE_REL;
+    manualSummary = `, session=${AUTH_STORAGE_STATE_REL} (cookies=${state.cookies}, localStorage=${state.origins})`;
+  } else if (effectiveMode === "storage-state") {
     const state = buildStorageState(auth, baseUrl);
     const parsedState = PlaywrightStorageStateSchema.safeParse(state);
     if (!parsedState.success) {
@@ -2390,8 +2679,128 @@ async function prepareAuthPlan(
     );
     storageStatePath = AUTH_STORAGE_STATE_REL;
     targetAuth.storageStatePath = AUTH_STORAGE_STATE_REL;
+    targetAuth.seed = auth.seed;
+    addMetadata(targetAuth);
     generatedFiles.push(AUTH_STORAGE_STATE_REL);
+  } else if (effectiveMode === "dev-bypass") {
+    if (process.env.NODE_ENV === "production") {
+      throw new RunnerConfigError(
+        "dev-bypass запрещён при NODE_ENV=production: локальный обход никогда не должен попадать в production-сборку.",
+      );
+    }
+    let parsedBase: URL;
+    try {
+      parsedBase = new URL(baseUrl);
+    } catch {
+      throw new RunnerConfigError(`dev-bypass requires a valid local baseUrl, got "${baseUrl}"`);
+    }
+    if (
+      (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") ||
+      !isLocalAuthHostname(parsedBase.hostname)
+    ) {
+      throw new RunnerConfigError(
+        `dev-bypass разрешён только для localhost/127.0.0.1/::1; baseUrl "${baseUrl}" (${parsedBase.hostname}) запрещён. Используйте mock-session/storage-state/manual-telegram для внешних стендов.`,
+      );
+    }
+    const envFlag = auth.devBypass.envFlag;
+    const storageKey = auth.devBypass.storageKey;
+    const seed = {
+      ...auth.seed,
+      localStorage: { ...auth.seed.localStorage, [storageKey]: "qa-mock-dev-bypass" },
+    };
+    targetAuth.seed = seed;
+    targetAuth.mockRoutes = auth.mockRoutes;
+    targetAuth.devBypass = {
+      envFlag,
+      storageKey,
+      allowedHosts: ["localhost", "127.0.0.1", "::1"],
+      devOnly: true,
+      scaffoldPath: AUTH_DEV_BYPASS_MD_REL,
+    };
+    addMetadata(targetAuth);
+    effectiveMockRoutes = auth.mockRoutes;
+    const scaffoldJson = {
+      schemaVersion: 1,
+      strategy: "dev-bypass",
+      devOnly: true,
+      productionSafe: false,
+      baseUrl,
+      allowedHosts: ["localhost", "127.0.0.1", "::1"],
+      envFlag,
+      storageKey,
+      syntheticValue: "qa-mock-dev-bypass",
+      authGuards: auth.authGuards,
+      seed,
+      mockRoutes: auth.mockRoutes,
+      scaffoldPath: AUTH_DEV_BYPASS_MD_REL,
+      note: "Scaffold only: qa-runner did not modify project source. Enable only for DEV/localhost, never in production builds.",
+    };
+    await writeFile(
+      resolve(cwd, AUTH_DEV_BYPASS_JSON_REL),
+      `${JSON.stringify(scaffoldJson, null, 2)}\n`,
+      "utf8",
+    );
+    await writeFile(
+      resolve(cwd, AUTH_DEV_BYPASS_MD_REL),
+      buildDevBypassReadme({
+        baseUrl,
+        envFlag,
+        storageKey,
+        authGuards: auth.authGuards,
+        ...(auth.notes !== undefined ? { notes: auth.notes } : {}),
+      }),
+      "utf8",
+    );
+    generatedFiles.push(AUTH_DEV_BYPASS_JSON_REL, AUTH_DEV_BYPASS_MD_REL);
+    devBypassSummary = `, env=${envFlag}, scaffold=${AUTH_DEV_BYPASS_MD_REL}`;
+  } else if (effectiveMode === "staging-seed") {
+    const seedEndpoint = authOptions.seedUrl ?? auth.staging.seedEndpoint;
+    const resetEndpoint = authOptions.resetUrl ?? auth.staging.resetEndpoint;
+    if (seedEndpoint === undefined || resetEndpoint === undefined) {
+      throw new RunnerConfigError(
+        "staging-seed требует --auth-seed-url и --auth-reset-url (или параметры в мастере qa analyze и --auth-allow-external для внешнего стенда)",
+      );
+    }
+    const allowExternal = authOptions.allowExternal === true;
+    try {
+      assertAuthEndpointAllowed(seedEndpoint, baseUrl, allowExternal, "staging seed endpoint");
+      assertAuthEndpointAllowed(resetEndpoint, baseUrl, allowExternal, "staging reset endpoint");
+      resolveAuthEndpointUrl(seedEndpoint, baseUrl);
+      resolveAuthEndpointUrl(resetEndpoint, baseUrl);
+    } catch (error) {
+      throw new RunnerConfigError(formatErrorDetails(error));
+    }
+    targetAuth.seed = auth.seed;
+    targetAuth.mockRoutes = auth.mockRoutes;
+    targetAuth.staging = {
+      seedEndpoint,
+      resetEndpoint,
+      ...(allowExternal ? { allowExternal: true } : {}),
+    };
+    addMetadata(targetAuth);
+    const stagingFile = {
+      schemaVersion: 1,
+      strategy: "staging-seed",
+      synthetic: true,
+      note: "Generated staging seed config. Synthetic qa-mock values only, no real credentials.",
+      seedEndpoint,
+      resetEndpoint,
+      allowExternal,
+      seed: auth.seed,
+      mockRoutes: auth.mockRoutes,
+    };
+    await writeFile(
+      resolve(cwd, AUTH_STAGING_SEED_REL),
+      `${JSON.stringify(stagingFile, null, 2)}\n`,
+      "utf8",
+    );
+    generatedFiles.push(AUTH_STAGING_SEED_REL);
+    stagingSummary =
+      `, seed=${seedEndpoint}, reset=${resetEndpoint}` +
+      (allowExternal ? " (внешний стенд подтверждён --auth-allow-external)" : "");
   } else {
+    targetAuth.seed = auth.seed;
+    addMetadata(targetAuth);
     const mockSessionFile = {
       schemaVersion: 1,
       mode: "mock-session",
@@ -2408,19 +2817,23 @@ async function prepareAuthPlan(
     generatedFiles.push(AUTH_MOCK_SESSION_REL);
   }
 
-  await ensureGitignoreEntries(cwd, ["qa/.tmp/", "qa/.auth/", "qa/.auth-state.json", "qa/auth-state.json"]);
+  await ensureGitignoreEntries(cwd, GITIGNORE_AUTH_ENTRIES);
 
   const summary =
-    `режим=${effectiveMode}, обнаружена=${auth.detected ? "да" : "нет"}, ` +
+    `режим=${summaryMode}${requestedMode !== summaryMode ? ` (запрошено ${requestedMode})` : ""}, обнаружена=${auth.detected ? "да" : "нет"}, ` +
     `guard=${auth.authGuards.length}, ключей=${auth.storageKeys.length}, ` +
     `cookies=${auth.cookieNames.length}, auth-маршрутов=${auth.authRoutes.length}, ` +
-    `mockRoutes=${auth.mockRoutes.length}` +
+    `mockRoutes=${effectiveMockRoutes.length}` +
+    stagingSummary +
+    devBypassSummary +
+    (hasMetadata ? "" : "") +
+    manualSummary +
     (generatedFiles.length > 0 ? `, файлы=${generatedFiles.join(", ")}` : "");
 
   return {
     mode: effectiveMode,
     detected: auth.detected,
-    mockRoutes: auth.mockRoutes,
+    mockRoutes: effectiveMockRoutes,
     targetAuth,
     ...(storageStatePath !== undefined ? { storageStatePath } : {}),
     generatedFiles,
@@ -2578,6 +2991,284 @@ async function validatePlanFile(planPath: string): Promise<ValidationOutcome> {
   return validatePlanObject(parsed);
 }
 
+interface ManualPlanEntry {
+  readonly path: string;
+  readonly rel: string;
+  readonly data: JsonObject;
+}
+
+function loadManualAuthPlan(cwd: string, explicitPlanPath: string | undefined): ManualPlanEntry | undefined {
+  if (explicitPlanPath !== undefined) {
+    const path = resolve(cwd, explicitPlanPath);
+    if (!existsSync(path)) {
+      throw new RunnerConfigError(`Plan not found: ${explicitPlanPath}`);
+    }
+    let data: unknown;
+    try {
+      data = JSON.parse(readFileSync(path, "utf8"));
+    } catch (error) {
+      throw new RunnerConfigError(`Invalid JSON in plan ${explicitPlanPath}: ${formatErrorDetails(error)}`);
+    }
+    if (!isObject(data)) throw new RunnerConfigError(`Plan ${explicitPlanPath} must be a JSON object`);
+    return { path, rel: explicitPlanPath, data };
+  }
+  const defaultPath = resolve(cwd, PLAN_REL);
+  if (!existsSync(defaultPath)) return undefined;
+  let data: unknown;
+  try {
+    data = JSON.parse(readFileSync(defaultPath, "utf8"));
+  } catch (error) {
+    throw new RunnerConfigError(`Invalid JSON in plan ${PLAN_REL}: ${formatErrorDetails(error)}`);
+  }
+  if (!isObject(data)) return undefined;
+  return { path: defaultPath, rel: PLAN_REL, data };
+}
+
+function planBaseUrlFromEntry(plan: ManualPlanEntry): string | undefined {
+  if (!isObject(plan.data.target)) return undefined;
+  const value = plan.data.target.baseUrl;
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+/** Best-effort target URL for manual auth: existing plan baseUrl (if a readable plan exists). */
+export function suggestManualAuthUrl(cwd: string, planPath?: string): string | undefined {
+  try {
+    const plan = loadManualAuthPlan(cwd, planPath);
+    return plan !== undefined ? planBaseUrlFromEntry(plan) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function attachManualStateToPlan(cwd: string, plan: ManualPlanEntry, storageRel: string): Promise<string> {
+  const next = structuredClone(plan.data);
+  const target = isObject(next.target) ? next.target : {};
+  target.storageStatePath = storageRel;
+  const existingAuth = isObject(target.auth) ? target.auth : {};
+  target.auth = { ...existingAuth, mode: "storage-state", storageStatePath: storageRel };
+  next.target = target;
+  const validated = TestPlanSchema.safeParse(next);
+  if (!validated.success) {
+    const details = validated.error.issues
+      .slice(0, 5)
+      .map((issue) => `${issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)"}: ${issue.message}`)
+      .join("; ");
+    throw new RunnerConfigError(`Plan ${plan.rel} is invalid after attaching storageStatePath: ${details}`);
+  }
+  await writeFile(plan.path, `${JSON.stringify(validated.data, null, 2)}\n`, "utf8");
+  return plan.rel;
+}
+
+/**
+ * Manual headed bootstrap: opens a real browser, optionally clicks a Telegram login button,
+ * waits for terminal Enter or a confirmation selector, then saves a validated storageState.
+ * SIGINT/SIGTERM cancel safely and are reported as RunnerConfigError (exit 2).
+ */
+export async function runManualBootstrap(options: ManualAuthOptions = {}): Promise<ManualAuthResult> {
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const plan = loadManualAuthPlan(cwd, options.planPath);
+  const rawUrl = options.url ?? (plan !== undefined ? planBaseUrlFromEntry(plan) : undefined);
+  if (rawUrl === undefined || rawUrl.trim().length === 0) {
+    throw new RunnerConfigError(
+      'Manual auth requires a target URL: pass --url <http(s)://...> or have qa/test-plan.json with target.baseUrl (or run "qa auth --manual --url ...").',
+    );
+  }
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(rawUrl);
+  } catch {
+    throw new RunnerConfigError(`Manual auth: invalid target URL "${rawUrl}"`);
+  }
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    throw new RunnerConfigError(`Manual auth: target URL must be http(s): "${rawUrl}"`);
+  }
+
+  const timeoutMs = options.timeoutMs ?? AUTH_MANUAL_DEFAULT_TIMEOUT_MS;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1000) {
+    throw new RunnerConfigError(`Manual auth: invalid timeout ${String(timeoutMs)} (expected integer >= 1000 ms)`);
+  }
+  const telegramSelector = options.telegramSelector?.trim();
+  const confirmSelector = options.confirmSelector?.trim();
+  if (telegramSelector !== undefined && (telegramSelector.length === 0 || telegramSelector.length > 1000)) {
+    throw new RunnerConfigError("Manual auth: --auth-telegram-selector must be a non-empty selector (max 1000 chars)");
+  }
+  if (confirmSelector !== undefined && (confirmSelector.length === 0 || confirmSelector.length > 1000)) {
+    throw new RunnerConfigError("Manual auth: --auth-confirm-selector must be a non-empty selector (max 1000 chars)");
+  }
+  const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (confirmSelector === undefined && (options.noInteractive === true || !tty)) {
+    throw new RunnerConfigError(
+      "Manual auth requires an interactive TTY to confirm login (Enter) or an explicit --auth-confirm-selector <css> for non-interactive/selector confirmation.",
+    );
+  }
+
+  let signalReceived = false;
+  let abortReject!: (error: Error) => void;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    abortReject = reject;
+  });
+  abortPromise.catch(() => {
+    // Rejection is consumed by raceWithAbort when awaited.
+  });
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (signalReceived) return;
+    signalReceived = true;
+    abortReject(
+      new RunnerConfigError(
+        `Manual auth interrupted by ${signal}. Browser closed, storageState not saved (exit 2).`,
+      ),
+    );
+  };
+  const handleSigint = (): void => onSignal("SIGINT");
+  const handleSigterm = (): void => onSignal("SIGTERM");
+  process.on("SIGINT", handleSigint);
+  process.on("SIGTERM", handleSigterm);
+  const raceWithAbort = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, abortPromise]);
+
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  let context: Awaited<ReturnType<NonNullable<typeof browser>["newContext"]>> | undefined;
+  let rl: ReturnType<typeof createInterface> | undefined;
+  let waitTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    console.log(`[auth] Открываю headed-браузер для ручного входа: ${targetUrl.toString()}`);
+    console.log("[auth] Пароли/OTP/секреты не автоматизируются и не логируются.");
+    // Disable Playwright's own SIGINT/SIGTERM handlers so our cleanup never
+    // races with its default exit(130): we close the browser and exit with code 2.
+    browser = await raceWithAbort(
+      chromium.launch({ headless: false, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }),
+    );
+    context = await raceWithAbort(browser.newContext());
+    const page = await raceWithAbort(context.newPage());
+    try {
+      await raceWithAbort(
+        page.goto(targetUrl.toString(), {
+          waitUntil: "domcontentloaded",
+          timeout: Math.min(timeoutMs, 60_000),
+        }),
+      );
+    } catch (error) {
+      if (signalReceived) throw error;
+      throw new RunnerConfigError(
+        `Manual auth: cannot open ${targetUrl.toString()}: ${formatErrorDetails(error)}`,
+      );
+    }
+
+    if (telegramSelector !== undefined) {
+      console.log(`[auth] Пробую нажать кнопку входа Telegram: ${telegramSelector}`);
+      try {
+        const button = page.locator(telegramSelector).first();
+        await raceWithAbort(button.waitFor({ state: "visible", timeout: Math.min(5000, timeoutMs) }));
+        await raceWithAbort(button.click({ timeout: Math.min(5000, timeoutMs) }));
+        console.log("[auth] Кнопка Telegram нажата. Подтвердите вход в браузере (например, в Telegram).");
+      } catch (error) {
+        if (signalReceived) throw error;
+        console.log(
+          `[auth] Кнопка Telegram по селектору не найдена/не нажата (${formatErrorDetails(error)}). Продолжайте вход вручную в открытом окне.`,
+        );
+      }
+    }
+
+    if (confirmSelector !== undefined) {
+      console.log(`[auth] Ожидаю появления авторизованного селектора: ${confirmSelector} (до ${timeoutMs} мс)...`);
+      try {
+        await raceWithAbort(
+          page.locator(confirmSelector).first().waitFor({ state: "visible", timeout: timeoutMs }),
+        );
+      } catch (error) {
+        if (signalReceived) throw error;
+        throw new RunnerConfigError(
+          `Manual auth: confirmation selector did not become visible within ${timeoutMs} ms: ${confirmSelector}`,
+        );
+      }
+      console.log("[auth] Селектор авторизации найден.");
+    } else {
+      console.log('[auth] Войдите вручную в открытом окне браузера (например, через Telegram).');
+      console.log("[auth] После успешного входа нажмите Enter здесь для сохранения сессии (Ctrl+C/SIGINT — отмена, exit 2).");
+      rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+      rl.on("SIGINT", handleSigint);
+      const confirmed = rl.question("Подтвердите успешный вход (Enter): ");
+      confirmed.catch(() => {
+        // Timeout/abort is surfaced through raceWithAbort below.
+      });
+      waitTimer = setTimeout(() => {
+        // Closing readline rejects the pending question; raceWithAbort settles via abortPromise.
+        abortReject(
+          new RunnerConfigError(`Manual auth timed out waiting for terminal confirmation after ${timeoutMs} ms`),
+        );
+      }, timeoutMs);
+      await raceWithAbort(confirmed);
+    }
+
+    const state = await raceWithAbort(context.storageState());
+    const validated = PlaywrightStorageStateSchema.safeParse(state);
+    if (!validated.success) {
+      const details = validated.error.issues
+        .slice(0, 5)
+        .map((issue) => `${issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)"}: ${issue.message}`)
+        .join("; ");
+      throw new RunnerConfigError(`Manual auth: Playwright storageState failed schema validation: ${details}`);
+    }
+    const localEntries = validated.data.origins.reduce(
+      (sum, origin) => sum + (origin.localStorage?.length ?? 0),
+      0,
+    );
+    if (validated.data.cookies.length === 0 && localEntries === 0) {
+      throw new RunnerConfigError(
+        "Manual auth: storageState is empty (no cookies or localStorage entries). Complete the login in the browser and try again.",
+      );
+    }
+    await mkdir(resolve(cwd, AUTH_DIR_REL), { recursive: true });
+    const storagePath = resolve(cwd, AUTH_STORAGE_STATE_REL);
+    await writeFile(storagePath, `${JSON.stringify(validated.data, null, 2)}\n`, "utf8");
+    await ensureGitignoreEntries(cwd, GITIGNORE_AUTH_ENTRIES);
+    const verified = validateStorageStateFile(cwd, AUTH_STORAGE_STATE_REL);
+
+    let planUpdated: string | undefined;
+    if (options.attach !== false && plan !== undefined) {
+      planUpdated = await attachManualStateToPlan(cwd, plan, AUTH_STORAGE_STATE_REL);
+    }
+    console.log(
+      `[auth] storageState проверен и сохранён: ${AUTH_STORAGE_STATE_REL} (cookies=${verified.cookies}, localStorage=${verified.origins})`,
+    );
+    if (planUpdated !== undefined) {
+      console.log(`[auth] План обновлён: ${planUpdated} (target.storageStatePath=${AUTH_STORAGE_STATE_REL})`);
+    }
+    return {
+      storageStatePath: storagePath,
+      storageStateRel: AUTH_STORAGE_STATE_REL,
+      url: targetUrl.toString(),
+      cookies: verified.cookies,
+      origins: verified.origins,
+      ...(planUpdated !== undefined ? { planUpdated } : {}),
+    };
+  } catch (error) {
+    if (error instanceof RunnerConfigError) throw error;
+    if (signalReceived) {
+      throw new RunnerConfigError("Manual auth interrupted by signal. Browser closed, storageState not saved (exit 2).");
+    }
+    throw new RunnerConfigError(`Manual auth failed: ${formatErrorDetails(error)}`);
+  } finally {
+    if (waitTimer !== undefined) clearTimeout(waitTimer);
+    try {
+      rl?.close();
+    } catch {
+      // Ignore readline close errors.
+    }
+    try {
+      await context?.close();
+    } catch {
+      // Browser/context may already be closed.
+    }
+    try {
+      await browser?.close();
+    } catch {
+      // Browser may already be closed.
+    }
+    process.removeListener("SIGINT", handleSigint);
+    process.removeListener("SIGTERM", handleSigterm);
+  }
+}
+
 export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeResult> {
   const cwd = resolve(options.cwd ?? process.cwd());
   const model = options.model ?? ANALYZE_DEFAULT_MODEL;
@@ -2671,7 +3362,11 @@ export async function runAnalyze(options: AnalyzeOptions = {}): Promise<AnalyzeR
     if (authMode !== "off") {
       const stackForAuth = normalizeStackPayload(results[0]);
       const authBaseUrl = requiredString(stackForAuth.baseUrl, 2048) ?? "http://127.0.0.1:4173";
-      authPlan = await prepareAuthPlan(cwd, authMode, results[3], authBaseUrl);
+      authPlan = await prepareAuthPlan(cwd, authMode, results[3], authBaseUrl, {
+        ...(options.authSeedUrl !== undefined ? { seedUrl: options.authSeedUrl } : {}),
+        ...(options.authResetUrl !== undefined ? { resetUrl: options.authResetUrl } : {}),
+        ...(options.authAllowExternal === true ? { allowExternal: true } : {}),
+      });
     }
     const assembled = assemblePlan(schema, results[0], results[1], results[2], authPlan);
     await writeFile(planPath, `${JSON.stringify(assembled.plan, null, 2)}\n`, "utf8");

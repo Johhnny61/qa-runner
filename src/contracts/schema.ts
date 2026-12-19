@@ -143,11 +143,76 @@ export const AuthSeedSchema = z.strictObject({
 });
 export type AuthSeed = z.infer<typeof AuthSeedSchema>;
 
+export function isLocalAuthHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
+/** Resolves a staging endpoint (absolute http(s) URL or path relative to baseUrl) and validates its shape. */
+export function resolveAuthEndpointUrl(endpoint: string, baseUrl: string): URL {
+  let parsed: URL;
+  if (endpoint.startsWith("/") && !endpoint.startsWith("//")) {
+    let base: URL;
+    try {
+      base = new URL(baseUrl);
+    } catch {
+      throw new Error(`Invalid baseUrl "${baseUrl}" for resolving auth endpoint "${endpoint}"`);
+    }
+    if (base.protocol !== "http:" && base.protocol !== "https:") {
+      throw new Error(`Auth endpoint baseUrl must be http(s): "${baseUrl}"`);
+    }
+    parsed = new URL(endpoint, base);
+  } else {
+    try {
+      parsed = new URL(endpoint);
+    } catch {
+      throw new Error(`Invalid auth endpoint URL "${endpoint}" (expected http(s) URL or /path)`);
+    }
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Auth endpoint must use http(s): "${endpoint}"`);
+  }
+  return parsed;
+}
+
+export function assertAuthEndpointAllowed(
+  endpoint: string,
+  baseUrl: string,
+  allowExternal: boolean,
+  label: string,
+): URL {
+  const url = resolveAuthEndpointUrl(endpoint, baseUrl);
+  if (!isLocalAuthHostname(url.hostname) && !allowExternal) {
+    throw new Error(
+      `${label} points to external/prod host "${url.hostname}": sending seed/reset/mocks there is blocked without explicit --auth-allow-external confirmation`,
+    );
+  }
+  return url;
+}
+
+const DevBypassConfigSchema = z.strictObject({
+  envFlag: nonEmpty.max(128),
+  storageKey: nonEmpty.max(256),
+  allowedHosts: z.array(nonEmpty.max(253).regex(/^\S+$/, "Host must not contain whitespace")).max(16),
+  devOnly: z.literal(true),
+  scaffoldPath: nonEmpty.max(512).optional(),
+});
+export type DevBypassConfig = z.infer<typeof DevBypassConfigSchema>;
+
+const StagingAuthConfigSchema = z.strictObject({
+  seedEndpoint: nonEmpty.max(2048),
+  resetEndpoint: nonEmpty.max(2048),
+  allowExternal: z.boolean().optional(),
+});
+export type StagingAuthConfig = z.infer<typeof StagingAuthConfigSchema>;
+
 export const AuthConfigSchema = z.strictObject({
-  mode: z.enum(["mock-session", "storage-state"]).optional(),
+  mode: z.enum(["mock-session", "storage-state", "dev-bypass", "staging-seed"]).optional(),
   seed: AuthSeedSchema.optional(),
   mockRoutes: z.array(MockRouteSchema).max(128).optional(),
   storageStatePath: nonEmpty.max(2048).optional(),
+  devBypass: DevBypassConfigSchema.optional(),
+  staging: StagingAuthConfigSchema.optional(),
   authGuards: z.array(z.string().max(500)).max(64).optional(),
   storageKeys: z.array(
     z.object({

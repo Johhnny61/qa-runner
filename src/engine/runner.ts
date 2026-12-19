@@ -7,7 +7,11 @@ import {
   PlaywrightStorageStateSchema,
   TARGET_TYPES,
   TestPlanSchema,
+  assertAuthEndpointAllowed,
+  isLocalAuthHostname,
+  resolveAuthEndpointUrl,
   type AuthCookie,
+  type AuthSeed,
   type ColorScheme,
   type CpuThrottle,
   type DataState,
@@ -69,6 +73,9 @@ import type { NetworkPolicy, PreparedTarget } from "../targets/types.js";
 import { ActionRunner, type StepResult } from "./actionRunner.js";
 
 export const DEFAULT_ARTIFACT_ROOT = "qa/.runs";
+export const RUN_AUTH_MODES = ["off", "dev-bypass", "staging-seed", "manual-telegram", "storage-state"] as const;
+export type RunAuthMode = (typeof RUN_AUTH_MODES)[number];
+export const MANUAL_STORAGE_STATE_REL = "qa/.auth/storage-state.json";
 
 export interface RunOverrides {
   readonly planPath?: string;
@@ -96,6 +103,11 @@ export interface RunOverrides {
   readonly maxActions?: number;
   readonly maxTimeMs?: number;
   readonly allowDestructive?: boolean;
+  readonly authMode?: RunAuthMode;
+  readonly authSeedUrl?: string;
+  readonly authResetUrl?: string;
+  readonly authAllowExternal?: boolean;
+  readonly authStorageStatePath?: string;
   readonly runId?: string;
   readonly cwd?: string;
   readonly artifactRoot?: string;
@@ -310,6 +322,81 @@ function applyOverrides(rawPlan: TestPlan, options: RunOverrides): TestPlan {
   return plan;
 }
 
+function normalizeAuthHost(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "");
+}
+
+/** Applies CLI/wizard A/B/C auth strategy overrides on top of the loaded plan. */
+function applyAuthOverrides(plan: TestPlan, options: RunOverrides): void {
+  const mode = options.authMode;
+  if (mode === undefined || mode === "off") return;
+  const existing = plan.target.auth;
+  if (mode === "dev-bypass") {
+    const existingBypass = existing?.devBypass;
+    const envFlag = existingBypass?.envFlag ?? "QA_DEV_BYPASS";
+    const storageKey = existingBypass?.storageKey ?? "qa.devBypass";
+    const baseSeed = existing?.seed ?? {};
+    plan.target.auth = {
+      ...(existing ?? {}),
+      mode: "dev-bypass",
+      devBypass: {
+        envFlag,
+        storageKey,
+        allowedHosts: ["localhost", "127.0.0.1", "::1"],
+        devOnly: true,
+        ...(existingBypass?.scaffoldPath !== undefined ? { scaffoldPath: existingBypass.scaffoldPath } : {}),
+      },
+      seed: {
+        ...baseSeed,
+        localStorage: {
+          ...(baseSeed.localStorage ?? {}),
+          [storageKey]: "qa-mock-dev-bypass",
+        },
+      },
+    };
+    return;
+  }
+  if (mode === "staging-seed") {
+    const seedEndpoint = options.authSeedUrl ?? existing?.staging?.seedEndpoint;
+    const resetEndpoint = options.authResetUrl ?? existing?.staging?.resetEndpoint;
+    if (seedEndpoint === undefined || resetEndpoint === undefined) {
+      throw new RunnerConfigError(
+        "staging-seed requires both seed/reset endpoints: pass --auth-seed-url and --auth-reset-url or configure target.auth.staging in the plan",
+      );
+    }
+    try {
+      resolveAuthEndpointUrl(seedEndpoint, plan.target.baseUrl);
+      resolveAuthEndpointUrl(resetEndpoint, plan.target.baseUrl);
+    } catch (error) {
+      throw new RunnerConfigError(errorMessage(error));
+    }
+    const allowExternal =
+      options.authAllowExternal === true || existing?.staging?.allowExternal === true;
+    plan.target.auth = {
+      ...(existing ?? {}),
+      mode: "staging-seed",
+      staging: {
+        seedEndpoint,
+        resetEndpoint,
+        ...(allowExternal ? { allowExternal: true } : {}),
+      },
+    };
+    return;
+  }
+  // manual-telegram and storage-state both bind a validated Playwright storageState file.
+  const storagePath =
+    options.authStorageStatePath ??
+    (mode === "manual-telegram"
+      ? MANUAL_STORAGE_STATE_REL
+      : existing?.storageStatePath ?? plan.target.storageStatePath ?? MANUAL_STORAGE_STATE_REL);
+  plan.target.storageStatePath = storagePath;
+  plan.target.auth = {
+    ...(existing ?? {}),
+    mode: "storage-state",
+    storageStatePath: storagePath,
+  };
+}
+
 function parseMatrixStrategy(value: string | undefined): MatrixStrategy {
   const strategy = value ?? "smoke";
   if (!(MATRIX_STRATEGIES as readonly string[]).includes(strategy)) {
@@ -425,12 +512,20 @@ function legacyCombinations(plan: TestPlan, profiles: readonly DeviceProfile[]):
  * Orchestrates target lifecycle, devices/aliases, flows, matrix combinations (module-matrix),
  * Playwright driver runs, optional BFS explorer (module-explorer), plugin hooks and cleanup.
  */
+interface ResolvedStagingAuth {
+  readonly seedEndpoint: string;
+  readonly resetEndpoint: string;
+  readonly allowExternal: boolean;
+  readonly seed: AuthSeed;
+}
+
 interface ResolvedAuthRuntime {
   readonly mockRoutes: MockRoute[];
   readonly storageStatePath?: string;
   readonly storageInit?: Readonly<Record<string, string>>;
   readonly sessionStorageInit?: Readonly<Record<string, string>>;
   readonly cookies?: readonly AuthCookie[];
+  readonly staging?: ResolvedStagingAuth;
 }
 
 function validateStorageStateData(data: unknown, label: string): void {
@@ -444,8 +539,76 @@ function validateStorageStateData(data: unknown, label: string): void {
   }
 }
 
-async function resolvePlanAuth(cwd: string, plan: TestPlan): Promise<ResolvedAuthRuntime> {
+async function resolvePlanAuth(
+  cwd: string,
+  plan: TestPlan,
+  options: { readonly allowExternal?: boolean } = {},
+): Promise<ResolvedAuthRuntime> {
   const auth = plan.target.auth;
+  if (auth?.mode === "dev-bypass") {
+    if (process.env.NODE_ENV === "production") {
+      throw new RunnerConfigError(
+        "dev-bypass запрещён при NODE_ENV=production: локальный обход нельзя использовать в production-сборке",
+      );
+    }
+    let parsedBase: URL;
+    try {
+      parsedBase = new URL(plan.target.baseUrl);
+    } catch {
+      throw new RunnerConfigError(`dev-bypass requires a valid local baseUrl, got "${plan.target.baseUrl}"`);
+    }
+    if (
+      (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") ||
+      !isLocalAuthHostname(parsedBase.hostname)
+    ) {
+      throw new RunnerConfigError(
+        `dev-bypass разрешён только для localhost/127.0.0.1/::1; baseUrl "${plan.target.baseUrl}" (host "${parsedBase.hostname}") заблокирован`,
+      );
+    }
+    const bypass = auth.devBypass;
+    if (!bypass) {
+      throw new RunnerConfigError("dev-bypass requires target.auth.devBypass configuration");
+    }
+    if (bypass.devOnly !== true) {
+      throw new RunnerConfigError("dev-bypass requires target.auth.devBypass.devOnly=true (never production builds)");
+    }
+    const nonLocalAllowed = bypass.allowedHosts.find((host) => !isLocalAuthHostname(host));
+    if (nonLocalAllowed !== undefined) {
+      throw new RunnerConfigError(
+        `dev-bypass allowedHosts must contain only localhost/127.0.0.1/::1, got "${nonLocalAllowed}"`,
+      );
+    }
+    const baseHost = normalizeAuthHost(parsedBase.hostname);
+    if (!bypass.allowedHosts.some((host) => normalizeAuthHost(host) === baseHost)) {
+      throw new RunnerConfigError(
+        `dev-bypass allowedHosts [${bypass.allowedHosts.join(", ")}] does not include baseUrl host "${parsedBase.hostname}"`,
+      );
+    }
+  }
+
+  let staging: ResolvedStagingAuth | undefined;
+  if (auth?.mode === "staging-seed") {
+    const cfg = auth.staging;
+    if (!cfg) {
+      throw new RunnerConfigError(
+        "staging-seed requires target.auth.staging.seedEndpoint and resetEndpoint",
+      );
+    }
+    const allowExternal = options.allowExternal === true || cfg.allowExternal === true;
+    try {
+      assertAuthEndpointAllowed(cfg.seedEndpoint, plan.target.baseUrl, allowExternal, "staging seed endpoint");
+      assertAuthEndpointAllowed(cfg.resetEndpoint, plan.target.baseUrl, allowExternal, "staging reset endpoint");
+    } catch (error) {
+      throw new RunnerConfigError(errorMessage(error));
+    }
+    staging = {
+      seedEndpoint: cfg.seedEndpoint,
+      resetEndpoint: cfg.resetEndpoint,
+      allowExternal,
+      seed: auth.seed ?? {},
+    };
+  }
+
   const rawStoragePath = plan.target.storageStatePath ?? auth?.storageStatePath;
   let storageStatePath: string | undefined;
   if (rawStoragePath !== undefined) {
@@ -478,7 +641,40 @@ async function resolvePlanAuth(cwd: string, plan: TestPlan): Promise<ResolvedAut
     ...(auth?.seed?.localStorage !== undefined ? { storageInit: auth.seed.localStorage } : {}),
     ...(auth?.seed?.sessionStorage !== undefined ? { sessionStorageInit: auth.seed.sessionStorage } : {}),
     ...(auth?.seed?.cookies !== undefined ? { cookies: auth.seed.cookies } : {}),
+    ...(staging !== undefined ? { staging } : {}),
   };
+}
+
+async function callStagingEndpoint(input: {
+  readonly endpoint: string;
+  readonly baseUrl: string;
+  readonly allowExternal: boolean;
+  readonly label: string;
+  readonly body: unknown;
+}): Promise<void> {
+  let url: URL;
+  try {
+    url = assertAuthEndpointAllowed(input.endpoint, input.baseUrl, input.allowExternal, input.label);
+  } catch (error) {
+    throw new RunnerConfigError(errorMessage(error));
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(input.body),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`${input.label} returned HTTP ${response.status} (${url.toString()})`);
+    }
+  } catch (error) {
+    throw new Error(`${input.label} request failed (${url.toString()}): ${errorMessage(error)}`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function resolveAuthCookies(
@@ -516,10 +712,13 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
       ? { plan: createMinimalWebPlan(options.url), path: "(minimal web-url plan)" }
       : await loadPlan(cwd, options.planPath);
   const overridden = applyOverrides(rawPlan, options);
+  applyAuthOverrides(overridden, options);
   const validated = TestPlanSchema.safeParse(overridden);
   if (!validated.success) throw configErrorFromIssues(planPath, validated.error.issues);
   const plan = validated.data;
-  const authRuntime = await resolvePlanAuth(cwd, plan);
+  const authRuntime = await resolvePlanAuth(cwd, plan, {
+    ...(options.authAllowExternal === true ? { allowExternal: true } : {}),
+  });
 
   const matrixStrategy = parseMatrixStrategy(options.matrix);
   const statesOverride = parseStatesOption(options.states);
@@ -642,6 +841,7 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
   const cases: RunCaseResult[] = [];
   let explorerReport: RunExplorerResult | undefined;
   let lastReport: QaReport | undefined;
+  let stagingSeedApplied = false;
 
   try {
     adapter = createTargetAdapter(plan.target.type);
@@ -650,6 +850,22 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
     cleanup.register("target-cleanup", async () => {
       await adapter?.cleanup(prepared, { cwd, signal: abortController.signal });
     });
+
+    if (authRuntime.staging !== undefined) {
+      try {
+        await callStagingEndpoint({
+          endpoint: authRuntime.staging.seedEndpoint,
+          baseUrl: prepared.baseUrl,
+          allowExternal: authRuntime.staging.allowExternal,
+          label: "staging seed endpoint",
+          body: { seed: authRuntime.staging.seed, baseUrl: prepared.baseUrl },
+        });
+        stagingSeedApplied = true;
+      } catch (error) {
+        if (error instanceof RunnerConfigError) throw error;
+        throw new RunnerConfigError(`Staging seed failed: ${errorMessage(error)}`);
+      }
+    }
 
     const runMeta: Record<string, unknown> = {
       targetType: plan.target.type,
@@ -1057,6 +1273,19 @@ export async function runPlan(options: RunOverrides = {}): Promise<RunSummary> {
     };
     await invokeHook(selectedPlugins, "onReport", makeHookContext(runId, cwd, reportMeta, plan));
   } finally {
+    if (stagingSeedApplied && authRuntime.staging !== undefined) {
+      try {
+        await callStagingEndpoint({
+          endpoint: authRuntime.staging.resetEndpoint,
+          baseUrl: prepared?.baseUrl ?? plan.target.baseUrl,
+          allowExternal: authRuntime.staging.allowExternal,
+          label: "staging reset endpoint",
+          body: { baseUrl: prepared?.baseUrl ?? plan.target.baseUrl, reset: true },
+        });
+      } catch (resetError) {
+        console.error(`Staging reset warning: ${errorMessage(resetError)}`);
+      }
+    }
     try {
       if (adapter) await adapter.cleanup(prepared, { cwd, signal: abortController.signal });
     } catch (cleanupError) {

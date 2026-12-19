@@ -3,10 +3,20 @@ import {
   ANALYZE_DEFAULT_CONCURRENCY,
   ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
   ANALYZE_DEFAULT_MODEL,
+  AUTH_MANUAL_DEFAULT_TIMEOUT_MS,
   listOpencodeModels,
+  parseAuthEndpointOption,
+  parseSelectorOption,
+  runManualBootstrap,
   type AuthMode,
 } from "./analyze.js";
-import type { DeviceSelector, Orientation } from "./contracts/schema.js";
+import {
+  isLocalAuthHostname,
+  resolveAuthEndpointUrl,
+  type DeviceSelector,
+  type Orientation,
+} from "./contracts/schema.js";
+import { MANUAL_STORAGE_STATE_REL, RunnerConfigError } from "./engine/runner.js";
 import {
   detectProject,
   type QaConfigMatrixStrategy,
@@ -32,9 +42,19 @@ interface Option {
   readonly label: string;
 }
 
+export interface WizardAuthSelection {
+  readonly authMode: "dev-bypass" | "staging-seed" | "manual-telegram";
+  readonly authSeedUrl?: string;
+  readonly authResetUrl?: string;
+  readonly authAllowExternal?: boolean;
+  readonly authStorageStatePath?: string;
+  readonly manualBootstrapDone?: boolean;
+}
+
 export interface WizardResult {
   readonly config: QaProjectConfig;
   readonly save: boolean;
+  readonly auth?: WizardAuthSelection;
 }
 
 export interface AnalyzeWizardDefaults {
@@ -44,6 +64,13 @@ export interface AnalyzeWizardDefaults {
   readonly dryRun?: boolean;
   readonly keepTmp?: boolean;
   readonly authMode?: AuthMode;
+  readonly authSeedUrl?: string;
+  readonly authResetUrl?: string;
+  readonly authAllowExternal?: boolean;
+  readonly authUrl?: string;
+  readonly authTelegramSelector?: string;
+  readonly authConfirmSelector?: string;
+  readonly authTimeoutMs?: number;
 }
 
 export interface AnalyzeWizardResult {
@@ -53,6 +80,14 @@ export interface AnalyzeWizardResult {
   readonly dryRun: boolean;
   readonly keepTmp: boolean;
   readonly authMode: AuthMode;
+  readonly authSeedUrl?: string;
+  readonly authResetUrl?: string;
+  readonly authAllowExternal?: boolean;
+  readonly authUrl?: string;
+  readonly authTelegramSelector?: string;
+  readonly authConfirmSelector?: string;
+  readonly authTimeoutMs?: number;
+  readonly manualAuthDone?: boolean;
 }
 
 export type AnalyzeNextAction = "exit" | "validate" | "run-fast";
@@ -66,6 +101,68 @@ export class WizardCancelledError extends Error {
 
 export function isWizardSupported(): boolean {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+interface WizardCancellation {
+  readonly promise: Promise<never>;
+  readonly isCancelled: () => boolean;
+  readonly setPromptCancel: (handler: (() => void) | undefined) => void;
+  readonly clearPromptCancel: (handler: () => void) => void;
+}
+
+let activeWizardCancellation: WizardCancellation | undefined;
+
+/**
+ * Keeps Ctrl+C/SIGINT cancellable while a wizard is awaiting async work or
+ * sitting between prompts. Prompt cleanup restores raw mode and the cursor.
+ */
+function beginWizardCancellation(): () => void {
+  let cancelled = false;
+  let promptCancel: (() => void) | undefined;
+  let rejectCancellation!: (error: Error) => void;
+  const promise = new Promise<never>((_resolve, reject) => {
+    rejectCancellation = reject;
+  });
+  promise.catch(() => {
+    // The rejection is consumed by guardWizardCancellation when needed.
+  });
+  const cancellation: WizardCancellation = {
+    promise,
+    isCancelled: () => cancelled,
+    setPromptCancel: (handler) => {
+      promptCancel = handler;
+    },
+    clearPromptCancel: (handler) => {
+      if (promptCancel === handler) promptCancel = undefined;
+    },
+  };
+  const onSigint = (): void => {
+    if (cancelled) return;
+    cancelled = true;
+    const cancelActivePrompt = promptCancel;
+    promptCancel = undefined;
+    try {
+      cancelActivePrompt?.();
+    } catch {
+      // The prompt may already have restored the terminal.
+    }
+    rejectCancellation(new WizardCancelledError());
+  };
+  process.on("SIGINT", onSigint);
+  const previous = activeWizardCancellation;
+  activeWizardCancellation = cancellation;
+  return () => {
+    process.removeListener("SIGINT", onSigint);
+    if (activeWizardCancellation === cancellation) {
+      activeWizardCancellation = previous;
+    }
+  };
+}
+
+function guardWizardCancellation<T>(promise: Promise<T>): Promise<T> {
+  const cancellation = activeWizardCancellation;
+  if (!cancellation) return promise;
+  return Promise.race([promise, cancellation.promise]);
 }
 
 function isHttpUrl(value: string): boolean {
@@ -84,6 +181,10 @@ function rawPrompt<T>(
 ): Promise<T> {
   const stdin = process.stdin;
   const stdout = process.stdout;
+  const cancellation = activeWizardCancellation;
+  if (cancellation?.isCancelled() === true) {
+    return Promise.reject(new WizardCancelledError());
+  }
   const wasRaw = stdin.isRaw ?? false;
   emitKeypressEvents(stdin);
   stdin.setRawMode(true);
@@ -118,7 +219,12 @@ function rawPrompt<T>(
   };
 
   return new Promise<T>((resolvePromise, rejectPromise) => {
+    let cleanedUp = false;
+    let cancelPrompt: (() => void) | undefined;
     const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (cancelPrompt) cancellation?.clearPromptCancel(cancelPrompt);
       stdin.removeListener("keypress", onKeypress);
       try {
         stdin.setRawMode(wasRaw);
@@ -137,6 +243,8 @@ function rawPrompt<T>(
       cleanup();
       rejectPromise(error);
     };
+    cancelPrompt = (): void => fail(new WizardCancelledError());
+    cancellation?.setPromptCancel(cancelPrompt);
     const onKeypress = (text: string, key: KeyLike): void => {
       if ((key.ctrl === true && key.name === "c") || key.name === "escape") {
         fail(new WizardCancelledError());
@@ -321,18 +429,26 @@ async function selectMany(
 }
 
 async function askText(question: string, defaultValue: string): Promise<string> {
+  const cancellation = activeWizardCancellation;
+  if (cancellation?.isCancelled() === true) {
+    throw new WizardCancelledError();
+  }
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
   return new Promise<string>((resolvePromise, rejectPromise) => {
     let settled = false;
+    let cancelPrompt: (() => void) | undefined;
     const finish = (callback: () => void): void => {
       if (settled) return;
       settled = true;
+      if (cancelPrompt) cancellation?.clearPromptCancel(cancelPrompt);
       process.stdin.removeListener("keypress", onKeypress);
       rl.removeListener("SIGINT", onSigint);
       rl.close();
       callback();
     };
     const onSigint = (): void => finish(() => rejectPromise(new WizardCancelledError()));
+    cancelPrompt = (): void => finish(() => rejectPromise(new WizardCancelledError()));
+    cancellation?.setPromptCancel(cancelPrompt);
     const onKeypress = (_text: string, key: KeyLike | undefined): void => {
       if (key?.name === "escape") finish(() => rejectPromise(new WizardCancelledError()));
     };
@@ -362,6 +478,172 @@ async function askModel(question: string, defaultValue: string): Promise<string>
     const value = await askText(question, defaultValue);
     if (/^\S+\/\S+$/.test(value)) return value;
     console.log(`  ${ui.red(`Нужен формат <provider/model>, например ${ANALYZE_DEFAULT_MODEL}`)}`);
+  }
+}
+
+async function askAuthEndpoint(question: string, defaultValue: string): Promise<string> {
+  for (;;) {
+    const value = await askText(question, defaultValue);
+    try {
+      return parseAuthEndpointOption(question, value);
+    } catch {
+      console.log(ui.red("  Нужен http(s) URL или путь от /, например /api/qa/seed"));
+    }
+  }
+}
+
+async function askOptionalSelector(question: string, defaultValue?: string): Promise<string | undefined> {
+  for (;;) {
+    const value = await askText(question, defaultValue ?? "");
+    if (value.length === 0) return undefined;
+    try {
+      return parseSelectorOption(question, value);
+    } catch {
+      console.log(ui.red("  Нужен непустой CSS-селектор без переводов строк (или пусто — пропустить)"));
+    }
+  }
+}
+
+function endpointHost(endpoint: string, baseUrl: string | undefined): string | undefined {
+  try {
+    if (endpoint.startsWith("/") && !endpoint.startsWith("//")) {
+      if (baseUrl === undefined || !isHttpUrl(baseUrl)) return undefined;
+      return resolveAuthEndpointUrl(endpoint, baseUrl).hostname;
+    }
+    return new URL(endpoint).hostname;
+  } catch {
+    return undefined;
+  }
+}
+
+async function promptStagingAuth(options: {
+  readonly baseUrl?: string;
+  readonly seedDefault?: string;
+  readonly resetDefault?: string;
+  readonly allowExternal?: boolean;
+}): Promise<{ authSeedUrl: string; authResetUrl: string; authAllowExternal?: boolean }> {
+  const authSeedUrl = await askAuthEndpoint(
+    "Seed endpoint изолированного стенда (--auth-seed-url)",
+    options.seedDefault ?? "/api/qa/seed",
+  );
+  const authResetUrl = await askAuthEndpoint(
+    "Reset endpoint изолированного стенда (--auth-reset-url)",
+    options.resetDefault ?? "/api/qa/reset",
+  );
+  let allowExternal = options.allowExternal === true;
+  if (!allowExternal) {
+    const externalHosts: string[] = [];
+    for (const endpoint of [authSeedUrl, authResetUrl]) {
+      const host = endpointHost(endpoint, options.baseUrl);
+      if (host !== undefined && !isLocalAuthHostname(host) && !externalHosts.includes(host)) {
+        externalHosts.push(host);
+      }
+    }
+    if (externalHosts.length > 0) {
+      console.log(
+        ui.red(
+          `  Внимание: seed/reset указывают на внешний/prod хост (${externalHosts.join(", ")}). ` +
+            "Отправка разрешена только для подтверждённого изолированного стенда.",
+        ),
+      );
+      const confirmed = await selectOne(
+        "Подтвердить внешний стенд (--auth-allow-external)?",
+        [
+          { value: "no", label: "нет — заблокировать (код 2)" },
+          { value: "yes", label: "да — подтверждаю отправку seed/reset на этот хост" },
+        ],
+        0,
+      );
+      if (confirmed !== "yes") {
+        throw new RunnerConfigError(
+          `staging-seed: внешний/prod хост "${externalHosts.join(", ")}" заблокирован без явного подтверждения --auth-allow-external`,
+        );
+      }
+      allowExternal = true;
+    }
+  }
+  return {
+    authSeedUrl,
+    authResetUrl,
+    ...(allowExternal ? { authAllowExternal: true } : {}),
+  };
+}
+
+interface ManualPromptValues {
+  readonly url: string;
+  readonly telegramSelector?: string;
+  readonly confirmSelector?: string;
+  readonly timeoutMs: number;
+}
+
+async function askManualAuthInputs(defaults: {
+  readonly url?: string;
+  readonly telegramSelector?: string;
+  readonly confirmSelector?: string;
+  readonly timeoutMs?: number;
+}): Promise<ManualPromptValues> {
+  const url = await askUrl("URL для ручного входа (Telegram)", defaults.url ?? "http://localhost:5173");
+  const telegramSelector = await askOptionalSelector(
+    "CSS-селектор кнопки Telegram (пусто — без автоклика)",
+    defaults.telegramSelector,
+  );
+  const confirmSelector = await askOptionalSelector(
+    "CSS-селектор подтверждения входа (пусто — подтверждение Enter в терминале)",
+    defaults.confirmSelector,
+  );
+  let timeoutMs = defaults.timeoutMs ?? AUTH_MANUAL_DEFAULT_TIMEOUT_MS;
+  for (;;) {
+    const raw = await askText(
+      "Таймаут ожидания входа, секунд",
+      String(Math.max(1, Math.round(timeoutMs / 1000))),
+    );
+    if (/^\d+$/.test(raw)) {
+      const seconds = Number(raw);
+      if (Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 86_400) {
+        timeoutMs = seconds * 1000;
+        break;
+      }
+    }
+    console.log(ui.red("  Нужно целое число секунд от 1 до 86400"));
+  }
+  return {
+    url,
+    ...(telegramSelector !== undefined ? { telegramSelector } : {}),
+    ...(confirmSelector !== undefined ? { confirmSelector } : {}),
+    timeoutMs,
+  };
+}
+
+async function runManualAuthFromWizard(cwd: string, values: ManualPromptValues): Promise<void> {
+  const result = await runManualBootstrap({
+    cwd,
+    url: values.url,
+    ...(values.telegramSelector !== undefined ? { telegramSelector: values.telegramSelector } : {}),
+    ...(values.confirmSelector !== undefined ? { confirmSelector: values.confirmSelector } : {}),
+    timeoutMs: values.timeoutMs,
+  });
+  console.log(
+    ui.green(
+      `Сессия сохранена: ${result.storageStateRel} (cookies=${result.cookies}, localStorage=${result.origins})`,
+    ),
+  );
+}
+
+function assertLocalDevBypassUrl(baseUrl: string): void {
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    parsed = undefined;
+  }
+  if (
+    parsed === undefined ||
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    !isLocalAuthHostname(parsed.hostname)
+  ) {
+    throw new RunnerConfigError(
+      `dev-bypass разрешён только для localhost/127.0.0.1/::1; URL "${baseUrl}" заблокирован (код 2)`,
+    );
   }
 }
 
@@ -429,8 +711,21 @@ export async function runWizard(options: {
   readonly config?: QaProjectConfig;
   readonly preset?: "fast" | "full";
 }): Promise<WizardResult> {
+  const disposeCancellation = beginWizardCancellation();
+  try {
+    return await runWizardInteractive(options);
+  } finally {
+    disposeCancellation();
+  }
+}
+
+async function runWizardInteractive(options: {
+  readonly cwd: string;
+  readonly config?: QaProjectConfig;
+  readonly preset?: "fast" | "full";
+}): Promise<WizardResult> {
   const { cwd, config } = options;
-  const detection = await detectProject(cwd);
+  const detection = await guardWizardCancellation(detectProject(cwd));
 
   console.log(ui.title("Мастер qa run", "(Esc или Ctrl+C — отмена)"));
   console.log(ui.separator(58));
@@ -555,6 +850,47 @@ export async function runWizard(options: {
   const headed = extras.includes("headed");
   const recordAll = extras.includes("recordAll");
 
+  const authChoice = await selectOne(
+    "Тестовая авторизация (A/B/C)",
+    [
+      { value: "off", label: "off — не менять авторизацию из плана" },
+      {
+        value: "dev-bypass",
+        label: "A dev-bypass — локальный DEV-обход только для localhost/127.0.0.1",
+      },
+      {
+        value: "staging-seed",
+        label: "B staging-seed — seed/reset изолированного стенда (защита от prod)",
+      },
+      {
+        value: "manual-telegram",
+        label: "C manual-telegram — ручной вход (Telegram) в headed-браузере + storageState",
+      },
+    ],
+    0,
+  );
+  let authSelection: WizardAuthSelection | undefined;
+  if (authChoice === "dev-bypass") {
+    assertLocalDevBypassUrl(baseUrl);
+    console.log(
+      ui.dim(
+        "dev-bypass: только DEV + localhost/127.0.0.1, в план добавляются флаг/seed и scaffold qa/.auth/dev-bypass.md; код проекта не меняется.",
+      ),
+    );
+    authSelection = { authMode: "dev-bypass" };
+  } else if (authChoice === "staging-seed") {
+    const staging = await promptStagingAuth({ baseUrl });
+    authSelection = { authMode: "staging-seed", ...staging };
+  } else if (authChoice === "manual-telegram") {
+    const manual = await askManualAuthInputs({ url: baseUrl });
+    await runManualAuthFromWizard(cwd, manual);
+    authSelection = {
+      authMode: "manual-telegram",
+      authStorageStatePath: MANUAL_STORAGE_STATE_REL,
+      manualBootstrapDone: true,
+    };
+  }
+
   const save = (await selectOne(
     "Сохранить выбранные дефолты в qa/config.json?",
     [
@@ -613,8 +949,9 @@ export async function runWizard(options: {
   console.log(`  ${ui.bold("Ориентация:")} ${orientation}`);
   console.log(`  ${ui.bold("Матрица:")} ${matrix}`);
   console.log(`  ${ui.bold("Опции:")} ${extraSummary.length > 0 ? extraSummary.join(", ") : "нет"}`);
+  console.log(`  ${ui.bold("Авторизация:")} ${authSelection?.authMode ?? "off (из плана)"}`);
   console.log(`  ${ui.bold("Сохранить в qa/config.json:")} ${save ? "да" : "нет"}`);
-  return { config: result, save };
+  return { config: result, save, ...(authSelection !== undefined ? { auth: authSelection } : {}) };
 }
 
 /** Interactive qa analyze wizard. The caller decides whether TTY/flag conditions allow it. */
@@ -622,15 +959,32 @@ export async function runAnalyzeWizard(options: {
   readonly cwd: string;
   readonly defaults?: AnalyzeWizardDefaults;
   readonly opencodeBin?: string;
+  readonly defaultAuthUrl?: string;
+}): Promise<AnalyzeWizardResult> {
+  const disposeCancellation = beginWizardCancellation();
+  try {
+    return await runAnalyzeWizardInteractive(options);
+  } finally {
+    disposeCancellation();
+  }
+}
+
+async function runAnalyzeWizardInteractive(options: {
+  readonly cwd: string;
+  readonly defaults?: AnalyzeWizardDefaults;
+  readonly opencodeBin?: string;
+  readonly defaultAuthUrl?: string;
 }): Promise<AnalyzeWizardResult> {
   const { cwd, defaults } = options;
   console.log(ui.title("Мастер qa analyze", "(Esc или Ctrl+C — отмена)"));
   console.log(ui.separator(58));
   console.log(ui.dim("Получаю список моделей: opencode models…"));
-  const listed = await listOpencodeModels({
-    cwd,
-    ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
-  });
+  const listed = await guardWizardCancellation(
+    listOpencodeModels({
+      cwd,
+      ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
+    }),
+  );
   if (listed.fallback) {
     const reason = listed.error ? ` (${listed.error})` : "";
     console.log(
@@ -696,7 +1050,25 @@ export async function runAnalyzeWizard(options: {
     ),
   );
 
-  const authModeValues = ["off", "auto", "mock-session", "storage-state"] as const;
+  const mode = await selectOne(
+    "Режим",
+    [
+      { value: "normal", label: "обычный — выполнить анализ и записать qa/test-plan.json" },
+      { value: "dry-run", label: "dry-run — показать задачи без вызовов opencode и записи" },
+    ],
+    defaults?.dryRun ? 1 : 0,
+  );
+  const dryRun = mode === "dry-run";
+
+  const authModeValues = [
+    "off",
+    "auto",
+    "mock-session",
+    "storage-state",
+    "dev-bypass",
+    "staging-seed",
+    "manual-telegram",
+  ] as const;
   const authMode = (await selectOne(
     "Тестовая авторизация (--auth-mode)",
     [
@@ -716,19 +1088,83 @@ export async function runAnalyzeWizard(options: {
         value: "storage-state",
         label: "storage-state — Playwright storageState (qa/.auth/storage-state.json)",
       },
+      {
+        value: "dev-bypass",
+        label: "A dev-bypass — локальный DEV-обход только localhost/127.0.0.1 (scaffold, не прод)",
+      },
+      {
+        value: "staging-seed",
+        label: "B staging-seed — seed/reset изолированного стенда (блок внешних URL без подтверждения)",
+      },
+      {
+        value: "manual-telegram",
+        label: "C manual-telegram — headed-вход Telegram + qa/.auth/storage-state.json",
+      },
     ],
     pickIndex(authModeValues, defaults?.authMode ?? "off", "off"),
   )) as AuthMode;
 
-  const mode = await selectOne(
-    "Режим",
-    [
-      { value: "normal", label: "обычный — выполнить анализ и записать qa/test-plan.json" },
-      { value: "dry-run", label: "dry-run — показать задачи без вызовов opencode и записи" },
-    ],
-    defaults?.dryRun ? 1 : 0,
-  );
-  const dryRun = mode === "dry-run";
+  let authExtras: {
+    authSeedUrl?: string;
+    authResetUrl?: string;
+    authAllowExternal?: boolean;
+    authUrl?: string;
+    authTelegramSelector?: string;
+    authConfirmSelector?: string;
+    authTimeoutMs?: number;
+    manualAuthDone?: boolean;
+  } = {};
+
+  if (authMode === "dev-bypass") {
+    console.log(
+      ui.dim(
+        "dev-bypass: задача auth сформирует scaffold qa/.auth/dev-bypass.{json,md}; обход только DEV + localhost/127.0.0.1, в production-сборку не попадает.",
+      ),
+    );
+    if (dryRun) {
+      console.log(ui.dim("dry-run: файлы scaffold не создаются."));
+    }
+  } else if (authMode === "staging-seed") {
+    const baseUrl = defaults?.authUrl ?? options.defaultAuthUrl;
+    const staging = await promptStagingAuth({
+      ...(baseUrl !== undefined ? { baseUrl } : {}),
+      ...(defaults?.authSeedUrl !== undefined ? { seedDefault: defaults.authSeedUrl } : {}),
+      ...(defaults?.authResetUrl !== undefined ? { resetDefault: defaults.authResetUrl } : {}),
+      ...(defaults?.authAllowExternal === true ? { allowExternal: true } : {}),
+    });
+    authExtras = { ...authExtras, ...staging };
+  } else if (authMode === "manual-telegram") {
+    if (dryRun) {
+      console.log(
+        ui.dim("dry-run: headed-bootstrap и запись qa/.auth/storage-state.json не выполняются."),
+      );
+    } else {
+      const manual = await askManualAuthInputs({
+        ...(defaults?.authUrl ?? options.defaultAuthUrl
+          ? { url: (defaults?.authUrl ?? options.defaultAuthUrl)! }
+          : {}),
+        ...(defaults?.authTelegramSelector !== undefined
+          ? { telegramSelector: defaults.authTelegramSelector }
+          : {}),
+        ...(defaults?.authConfirmSelector !== undefined
+          ? { confirmSelector: defaults.authConfirmSelector }
+          : {}),
+        ...(defaults?.authTimeoutMs !== undefined ? { timeoutMs: defaults.authTimeoutMs } : {}),
+      });
+      await runManualAuthFromWizard(cwd, manual);
+      authExtras = {
+        authUrl: manual.url,
+        ...(manual.telegramSelector !== undefined
+          ? { authTelegramSelector: manual.telegramSelector }
+          : {}),
+        ...(manual.confirmSelector !== undefined
+          ? { authConfirmSelector: manual.confirmSelector }
+          : {}),
+        authTimeoutMs: manual.timeoutMs,
+        manualAuthDone: true,
+      };
+    }
+  }
 
   const keepTmp =
     (await selectOne(
@@ -745,7 +1181,7 @@ export async function runAnalyzeWizard(options: {
       `max-fix-attempts=${maxFixAttempts}, auth-mode=${authMode}, ` +
       `режим=${dryRun ? "dry-run" : "обычный"}, keep-tmp=${keepTmp ? "да" : "нет"}`,
   );
-  return { model, concurrency, maxFixAttempts, dryRun, keepTmp, authMode };
+  return { model, concurrency, maxFixAttempts, dryRun, keepTmp, authMode, ...authExtras };
 }
 
 /** Offer the next step after a successful interactive qa analyze run. */

@@ -94,18 +94,18 @@ qa run --preset fast
 
 ### Интерактивный мастер
 
-В TTY голый `qa run` без `qa/config.json` сам запускает мастер. Явно: `qa run --wizard` или `qa run -i`. Мастер предлагает пресет (`fast`, `full` или «вручную»), затем цель (`vite-pwa` с `baseUrl` и `serverCommand` или `web-url` с URL), устройства (мультивыбор, можно `all`), ориентацию, матрицу и дополнительные опции `explore`, `headed`, `record-all`. Пресет заполняет устройства, ориентацию, матрицу и `explore` как начальные значения, но их можно изменить; перед запуском печатается краткая сводка выбранных параметров. Затем мастер предлагает сохранить дефолты в `qa/config.json` (`test-plan.json` не меняется). Управление: стрелки или `j`/`k`, цифры — быстрый выбор пункта; пробел — чекбоксы; Enter — подтвердить; Esc или Ctrl+C — отмена с кодом `2`. В не-TTY (CI, пайпы, тесты) и при передаче других флагов мастер не запускается; `--no-interactive` запрещает его явно. Сохранённые `matrix`, `explore`, `headed`, `recordAll` подхватываются как дефолты, но явные флаги и `--preset` по-прежнему сильнее.
+В TTY голый `qa run` без аргументов всегда сам запускает мастер — даже если `qa/config.json` уже существует (он подставит текущие дефолты). Явно: `qa run --wizard` или `qa run -i`. Мастер предлагает пресет (`fast`, `full` или «вручную»), затем цель (`vite-pwa` с `baseUrl` и `serverCommand` или `web-url` с URL), устройства (мультивыбор, можно `all`), ориентацию, матрицу, тестовую авторизацию A/B/C (`off`, `dev-bypass`, `staging-seed`, `manual-telegram`) и дополнительные опции `explore`, `headed`, `record-all`. Условные шаги: для `dev-bypass` проверяется локальный `baseUrl` (иначе код `2`); для `staging-seed` запрашиваются seed/reset URL, а внешний/prod-хост требует явного подтверждения (отказ — код `2`); для `manual-telegram` сразу открывается headed-браузер для ручного входа и сохранения `qa/.auth/storage-state.json`. Пресет заполняет устройства, ориентацию, матрицу и `explore` как начальные значения, но их можно изменить; перед запуском печатается краткая сводка выбранных параметров. Затем мастер предлагает сохранить дефолты в `qa/config.json` (`test-plan.json` не меняется). Управление: стрелки или `j`/`k`, цифры — быстрый выбор пункта; пробел — чекбоксы; Enter — подтвердить; Esc или Ctrl+C — отмена с кодом `2`. В не-TTY (CI, пайпы, тесты) и при передаче явных флагов или аргументов запуска (`--preset`, `--devices`, `--plan`, `--url`, `--no-interactive` и т.п.) мастер не запускается — прогон выполняется напрямую; `--no-interactive` запрещает его явно. В не-TTY при отсутствии плана и `--url` сохраняется прежний fallback с кодом выхода `2`. Сохранённые `matrix`, `explore`, `headed`, `recordAll` подхватываются как дефолты, но явные флаги и `--preset` по-прежнему сильнее.
 
 После завершения `qa run` в TTY (без `--no-interactive`) показывается интерактивное пост-меню. При падениях можно открыть `qa report`, открыть trace первого падения (пункт появляется, только если найден `trace.zip`), скопировать и показать `qa prompt fix --copy`, запустить `qa analyze` для обновления локаторов и плана или выйти; если падение похоже на auth-экран (редирект/сообщение про login, auth, 401/403, «требуется вход»), появляется отдельный пункт `qa analyze --auth-mode auto — подготовить тестовую авторизацию и обновить план` (открывает мастер анализа с выбранным режимом `auto`). Код выхода прогона сохраняется (`1` при падениях). Если всё PASS — открыть отчёт или выйти (`0`). В не-TTY и с `--no-interactive` пост-меню не показывается, печатаются обычные подсказки.
 
 ### Интерактивный мастер qa analyze
 
-В TTY голый `qa analyze` без флагов сам запускает мастер; явно — `qa analyze --wizard` или `qa analyze -i`. В не-TTY, при передаче флагов (`--model`, `--concurrency`, `--max-fix-attempts`, `--auth-mode`, `--dry-run`, `--keep-tmp`) или с `--no-interactive` мастер не запускается. Шаги мастера:
+В TTY голый `qa analyze` без флагов сам запускает мастер; явно — `qa analyze --wizard` или `qa analyze -i`. В не-TTY, при передаче флагов (`--model`, `--concurrency`, `--max-fix-attempts`, `--auth-mode`, `--auth-seed-url`, `--auth-reset-url`, `--auth-allow-external`, `--manual-auth`, `--auth-url`, `--auth-telegram-selector`, `--auth-confirm-selector`, `--auth-timeout-ms`, `--dry-run`, `--keep-tmp`) или с `--no-interactive` мастер не запускается. Шаги мастера:
 
 - модель: компактный прокручиваемый список из `opencode models` (короткий таймаут до 5 секунд); `opencode/deepseek-v4.1-flash-free` всегда первый и выбран по умолчанию; при ошибке или пустом выводе остаются модель по умолчанию и ручной ввод `<provider/model>`;
 - `--concurrency`: `1`, `2` (по умолчанию) или `4`;
 - `--max-fix-attempts`: `0`, `1`, `2` (по умолчанию) или `3`;
-- тестовая авторизация `--auth-mode`: `off` (по умолчанию), `auto`, `mock-session` или `storage-state`;
+- тестовая авторизация `--auth-mode`: `off` (по умолчанию), `auto`, `mock-session`, `storage-state`, `dev-bypass` (A), `staging-seed` (B) или `manual-telegram` (C). Условные шаги: для `dev-bypass` проверяется локальный `baseUrl` (не-localhost даёт код `2`); для `staging-seed` запрашиваются seed/reset URL, а внешний/prod-хост требует явного подтверждения (отказ — код `2`); для `manual-telegram` (кроме `--dry-run`) сразу открывается headed-браузер, запрашиваются URL/селекторы/таймаут и сохраняется `qa/.auth/storage-state.json`;
 - режим: обычный анализ или `--dry-run` (план задач без вызовов opencode и записи файлов);
 - `--keep-tmp`: да/нет.
 
@@ -131,9 +131,15 @@ qa run --preset fast
 - `--auth-mode off` — выключено (по умолчанию), задача `auth` не добавляется, поведение прежнее;
 - `--auth-mode auto` — найти auth-guard/защищённые маршруты и выбрать `mock-session` (или `storage-state`, если воркер так рекомендует);
 - `--auth-mode mock-session` — добавить в план `target.mockRoutes` и `target.auth.seed` (`localStorage`, `sessionStorage`, cookies) с синтетическими значениями `qa-mock-*`; `qa run` применит их к контексту браузера до загрузки страницы;
-- `--auth-mode storage-state` — сгенерировать Playwright storageState в `qa/.auth/storage-state.json`, записать путь в `target.storageStatePath` и `target.auth.storageStatePath`; `qa run` проверяет файл по JSON-схеме Playwright (`cookies` + `origins[].localStorage`) перед запуском и передаёт его в `storageState` контекста. Невалидный путь/JSON/схема дают код выхода `2`.
+- `--auth-mode storage-state` — сгенерировать Playwright storageState в `qa/.auth/storage-state.json`, записать путь в `target.storageStatePath` и `target.auth.storageStatePath`; `qa run` проверяет файл по JSON-схеме Playwright (`cookies` + `origins[].localStorage`) перед запуском и передаёт его в `storageState` контекста.
 
-При включённом режиме в `qa/.tmp/` добавляется изолированная задача `auth` с результатом `qa/.tmp/auth.json`: поиск в коде проекта auth-guard/middleware, ключей `localStorage`/`sessionStorage`/cookies, cookie-имён, login/logout/auth-маршрутов и auth API. Промт задачи запрещает обращаться к реальной БД, внешним OAuth-эндпоинтам и `.env`/секретам; в плане и сгенерированных файлах используются только синтетические placeholder-значения (`qa-mock-...`). Сгенерированные файлы сессии (`qa/.auth/mock-session.json` или `qa/.auth/storage-state.json`) и временная папка добавляются в `.gitignore` автоматически. При падении `qa run` на auth-экране пост-меню предлагает запустить `qa analyze --auth-mode auto`.
+Три стратегии тестовой авторизации (A/B/C) встроены в `qa analyze`, `qa run` и интерактивные мастера:
+
+- **A. `dev-bypass`** (`--auth-mode dev-bypass`) — только для локальной разработки и `localhost`/`127.0.0.1`/`::1`. `qa analyze` не меняет исходный код проекта, а создаёт scaffold `qa/.auth/dev-bypass.json` и `qa/.auth/dev-bypass.md` (пример проверки `import.meta.env.DEV`/`NODE_ENV=development` + локальный хост + синтетический ключ `qa-mock-dev-bypass`), а в план пишет `target.auth.devBypass` (`devOnly: true`, `allowedHosts` только локальные) и `target.auth.seed.localStorage`. `qa run` (и `qa analyze`) блокируют режим с кодом `2`, если `baseUrl` не локальный, `NODE_ENV=production` или `devOnly !== true`. В production-сборку обход не попадает;
+- **B. `staging-seed`** (`--auth-mode staging-seed --auth-seed-url <url> --auth-reset-url <url>`) — seed/reset изолированного стенда. URL могут быть абсолютными `http(s)` или путями от `/` относительно `baseUrl`. `qa analyze` сохраняет `target.auth.staging` и конфиг `qa/.auth/staging-seed.json`; `qa run` перед прогоном делает `POST` на seed, а после (в `finally`) — `POST` на reset с `{ baseUrl, reset: true }`. Внешний/prod-хост (не `localhost`/`127.0.0.1`/`::1`) блокируется с кодом `2` без явного подтверждения `--auth-allow-external` (в мастере — отдельный вопрос); подтверждение сохраняется как `target.auth.staging.allowExternal`. Ошибка seed даёт код `2`;
+- **C. `manual-telegram`** (`--auth-mode manual-telegram`, алиас `--manual-auth`) — ручной вход (например, Telegram) в headed-браузере. `qa auth --manual [--url <url>] [--plan <path>] [--telegram-selector <css>] [--confirm-selector <css>] [--timeout-ms <ms>] [--no-attach] [--no-interactive]` открывает Playwright, опционально нажимает кнопку Telegram, ждёт подтверждения Enter в терминале или появления CSS-селектора, проверяет схему и непустоту (`cookies` или `origins[].localStorage`) и сохраняет `qa/.auth/storage-state.json`, добавляя `qa/.auth/` в `.gitignore`. При наличии плана `qa/.auth/storage-state.json` прописывается в `target.storageStatePath` и `target.auth` (`mode: "storage-state"`, `storageStatePath`). Пароли, OTP и секреты не автоматизируются и не логируются. `SIGINT`/`SIGTERM` безопасно закрывают браузер без сохранения (код `2`); пустой storageState, невалидная схема и не-TTY без `--confirm-selector` дают код `2`. В мастере `qa analyze`/`qa run` выбор `manual-telegram` запускает этот bootstrap до анализа/прогона; в не-TTY `qa analyze`/`qa run` могут переиспользовать уже сохранённый `qa/.auth/storage-state.json`.
+
+При включённом режиме в `qa/.tmp/` добавляется изолированная задача `auth` с результатом `qa/.tmp/auth.json`: поиск в коде проекта auth-guard/middleware, ключей `localStorage`/`sessionStorage`/cookies, cookie-имён, login/logout/auth-маршрутов и auth API. Промт задачи запрещает обращаться к реальной БД, внешним OAuth-эндпоинтам и `.env`/секретам; в плане и сгенерированных файлах используются только синтетические placeholder-значения (`qa-mock-...`). Сгенерированные файлы сессии и scaffold (`qa/.auth/mock-session.json`, `qa/.auth/storage-state.json`, `qa/.auth/dev-bypass.{json,md}`, `qa/.auth/staging-seed.json`), а также `qa/.tmp/`, `qa/.auth-state.json`, `qa/auth-state.json` добавляются в `.gitignore` автоматически. Невалидный путь/JSON/схема `storageStatePath` дают код выхода `2`. При падении `qa run` на auth-экране пост-меню предлагает запустить `qa analyze --auth-mode auto`.
 
 ### Все команды и флаги
 
@@ -145,6 +151,7 @@ qa export-schema [--out <dir>]
 qa doctor [--install-opencode] [--no-interactive]
 qa run [plan] [опции]
 qa analyze [опции]
+qa auth --manual [опции]
 qa report [--path <file> | --run <runId> | --root <dir>] [--no-open]
 qa --help
 ```
@@ -154,7 +161,7 @@ qa --help
 | Флаг | Описание |
 | --- | --- |
 | `--plan <path>` | Путь к плану (альтернатива позиционному аргументу) |
-| `--wizard`, `-i` | Интерактивный мастер в TTY (пресет, цель, устройства, ориентация, матрица, доп. опции, сводка перед запуском) |
+| `--wizard`, `-i` | Интерактивный мастер в TTY (пресет, цель, устройства, ориентация, матрица, тестовая авторизация A/B/C, доп. опции, сводка перед запуском); голый `qa run` в TTY запускает его автоматически, явные флаги запускают прогон напрямую |
 | `--no-interactive` | Явно запретить мастер и пост-меню после прогона (CI, пайпы, тесты) |
 | `--preset <fast\|full>` | Готовый профиль запуска |
 | `--target <type>` | `vite-pwa`, `web-url`, `ios-native`, `android-native`, `desktop-app` |
@@ -175,6 +182,11 @@ qa --help
 | `--headed` | Показывать окна браузера |
 | `--record-all` | Сохранять видео и для успешных кейсов (падения пишутся всегда) |
 | `--update-baselines` | Перезаписать эталоны в `qa/baselines` текущими скриншотами |
+| `--auth-mode <mode>` | Стратегия авторизации: `off` (не менять план), `dev-bypass` (A, только localhost/127.0.0.1/::1 и DEV), `staging-seed` (B, seed/reset изолированного стенда), `manual-telegram` (C, ручной вход + `qa/.auth/storage-state.json`), `storage-state` |
+| `--auth-seed-url <url>`, `--auth-reset-url <url>` | Seed/reset endpoint для `staging-seed` (`http(s)` URL или `/path` от `baseUrl`) |
+| `--auth-allow-external` | Явно подтвердить внешний/prod-хост для `staging-seed` (иначе код `2`) |
+| `--manual-auth` | Алиас `--auth-mode manual-telegram` (headed-вход перед прогоном) |
+| `--auth-url <url>`, `--auth-telegram-selector <css>`, `--auth-confirm-selector <css>`, `--auth-timeout-ms <ms>` | Параметры ручного входа для `manual-telegram` |
 
 Плагины и модули: `network-guard`, `probe-console-net`, `probe-layout`, `probe-motion`, `probe-visual`, `module-matrix`, `module-explorer`, `reporter-json`, `reporter-html`, `reporter-cloud`. `reporter-json` и `reporter-html` включаются автоматически, если их явно не отключить через `--disable-modules`; `module-explorer` по умолчанию выключен; `reporter-cloud` — заглушка, включается только через `--modules reporter-cloud`.
 
@@ -188,7 +200,12 @@ qa --help
 | `--concurrency <n>` | Число параллельных воркеров (по умолчанию 2) |
 | `--max-fix-attempts <n>` | Максимум точечных исправлений по ошибке `qa validate` (по умолчанию 2) |
 | `--task-timeout-ms <ms>` | Необязательный лимит времени одного вызова `opencode run` в миллисекундах; `0` или отсутствие флага — без ограничения (по умолчанию) |
-| `--auth-mode <mode>` | Тестовая авторизация: `off` (по умолчанию), `auto`, `mock-session`, `storage-state`. Добавляет задачу `auth` в `qa/.tmp/auth.json`, поля `target.mockRoutes`/`target.auth.seed` или `target.storageStatePath` (с проверкой схемы) и файлы сессии в `qa/.auth/` (игнорируются `.gitignore`); без реальной БД и OAuth |
+| `--auth-mode <mode>` | Тестовая авторизация: `off` (по умолчанию), `auto`, `mock-session`, `storage-state`, `dev-bypass` (A), `staging-seed` (B), `manual-telegram` (C). Добавляет задачу `auth` в `qa/.tmp/auth.json`, поля `target.mockRoutes`/`target.auth.seed`/`target.auth.devBypass`/`target.auth.staging` или `target.storageStatePath` (с проверкой схемы) и файлы в `qa/.auth/` (игнорируются `.gitignore`); без реальной БД и OAuth |
+| `--auth-seed-url <url>`, `--auth-reset-url <url>` | Seed/reset endpoint для `staging-seed` (`http(s)` URL или `/path` от `baseUrl`) |
+| `--auth-allow-external` | Явно подтвердить внешний/prod-хост для `staging-seed` (без флага — код `2`) |
+| `--manual-auth` | Алиас `--auth-mode manual-telegram` (headed-вход + сохранение `qa/.auth/storage-state.json`) |
+| `--auth-url <url>` | URL ручного входа (по умолчанию `baseUrl` плана/`qa/config.json`) |
+| `--auth-telegram-selector <css>`, `--auth-confirm-selector <css>`, `--auth-timeout-ms <ms>` | Селектор кнопки Telegram, селектор подтверждения входа и таймаут (по умолчанию 180000 мс) для `manual-telegram` |
 | `--keep-tmp` | Не удалять `qa/.tmp/` после завершения |
 | `--dry-run` | Показать задачи и пути без вызовов opencode и записи файлов (наличие `opencode` не требуется) |
 | `--install-opencode` | Если `opencode` не найден — установить через `brew` или официальный скрипт без вопроса (для CI/скриптов; в TTY без флага команда сама спросит подтверждение) |
@@ -218,7 +235,22 @@ qa analyze --task-timeout-ms 300000
 qa analyze --no-interactive --auth-mode auto
 qa analyze --no-interactive --auth-mode mock-session
 qa analyze --no-interactive --auth-mode storage-state
+qa analyze --no-interactive --auth-mode dev-bypass
+qa analyze --no-interactive --auth-mode staging-seed --auth-seed-url http://127.0.0.1:5173/api/qa/seed --auth-reset-url http://127.0.0.1:5173/api/qa/reset
+qa analyze --no-interactive --auth-mode manual-telegram --auth-url http://localhost:5173 --auth-confirm-selector '#app'
+qa auth --manual --url http://localhost:5173
+qa auth --manual --telegram-selector '[data-testid="telegram-login"]' --confirm-selector '[data-testid="dashboard"]'
+qa run --url http://localhost:5173 --auth-mode dev-bypass --no-interactive
+qa run --url https://staging.example.test --auth-mode staging-seed --auth-seed-url /api/qa/seed --auth-reset-url /api/qa/reset --auth-allow-external --no-interactive
 ```
+
+### Ручной bootstrap сессии (`qa auth --manual`)
+
+```bash
+qa auth --manual [--url <url>] [--plan <path>] [--telegram-selector <css>] [--confirm-selector <css>] [--timeout-ms <ms>] [--no-attach] [--no-interactive]
+```
+
+Команда открывает headed-браузер Playwright, переходит на URL из `--url` или `target.baseUrl` плана, опционально нажимает кнопку Telegram по селектору и ждёт подтверждения входа: `Enter` в терминале (по умолчанию) или появления `--confirm-selector` (в том числе в не-TTY/CI). После подтверждения проверяет Playwright-схему и непустоту storageState, сохраняет `qa/.auth/storage-state.json`, добавляет `qa/.auth/` и временные файлы в `.gitignore`, а при наличии плана обновляет `target.storageStatePath` и `target.auth.storageStatePath` (`--no-attach` отключает обновление плана). В не-TTY без `--confirm-selector` или с `--no-interactive` без селектора команда сразу завершается с кодом `2`. `SIGINT`/`SIGTERM` безопасно закрывают браузер без сохранения файла (код `2`).
 
 В конце каждого `qa run` в не-TTY или с `--no-interactive` печатаются три короткие подсказки: путь и команда `qa report`; при падениях — точная команда `npx playwright show-trace` для первого `trace.zip` и команда `qa prompt fix --copy`; без падений — быстрый повтор и ссылка на `qa --help`. В TTY без `--no-interactive` вместо них показывается интерактивное пост-меню: `qa report`, trace первого падения (если есть `trace.zip`), при падении на auth-экране — `qa analyze --auth-mode auto` для подготовки тестовой авторизации, `qa prompt fix --copy`, `qa analyze` или выход; при PASS — `qa report` или выход.
 
@@ -340,9 +372,13 @@ npx playwright show-trace qa/.runs/<runId>/<label>/trace.zip
 | Воркер `qa analyze` долго не завершается | По умолчанию таймаута нет; ограничьте один вызов явно: `qa analyze --task-timeout-ms 300000`, а при ошибке смотрите лог из сообщения в `qa/.tmp/` |
 | `qa analyze` пишет, что `opencode CLI не найден`, и выходит с кодом 2 | Выполните `qa doctor --install-opencode` (или `qa analyze --install-opencode`), либо установите вручную: `brew install anomalyco/tap/opencode-v2` или `curl -fsSL https://opencode.ai/v2/install | bash`; затем перезапустите команду. В TTY можно запустить без флага — команда спросит подтверждение. Если бинарник лежит в нестандартном месте, задайте `QA_OPENCODE_BIN=/путь/к/opencode` |
 | `qa analyze --no-interactive` не устанавливает `opencode` сам | Это ожидаемо: без `--install-opencode` в не-TTY/`--no-interactive` команда не задаёт вопросов и не ставит ПО. Добавьте `--install-opencode` или установите вручную |
-| В терминале `qa run` задаёт вопросы мастера или показывает пост-меню | Это интерактивный режим в TTY (голый `qa run` без `qa/config.json` запускает мастер; после прогона показывается пост-меню); для скриптов добавьте `--no-interactive` или любые флаги (`--preset fast`) |
-| `qa run` падает на экране логина/авторизации или возвращает `401`/`403` | Подготовьте тестовую авторизацию: `qa analyze --no-interactive --auth-mode auto` (или `mock-session`/`storage-state`; в TTY можно через мастер). План получит `mockRoutes`/`seed` или `storageStatePath`, а сгенерированные файлы `qa/.auth/` будут добавлены в `.gitignore`. Реальные токены/БД не используются |
-| `qa run` пишет `Invalid storageState schema` или `cannot read storageStatePath` (код 2) | Проверьте, что `target.storageStatePath` — относительный путь внутри проекта, файл существует и содержит валидный Playwright storageState (`{"cookies": [...], "origins": [...]}`); пересоздайте его через `qa analyze --auth-mode storage-state` |
+| В терминале `qa run` задаёт вопросы мастера или показывает пост-меню | Это интерактивный режим в TTY (голый `qa run` без аргументов всегда запускает мастер, даже при наличии `qa/config.json`; после прогона показывается пост-меню); для скриптов добавьте `--no-interactive` или любые флаги запуска (`--preset fast`) |
+| `qa run` падает на экране логина/авторизации или возвращает `401`/`403` | Подготовьте тестовую авторизацию: `qa analyze --no-interactive --auth-mode auto` (или `mock-session`/`storage-state`/`dev-bypass`/`staging-seed`/`manual-telegram`; в TTY можно через мастер). План получит `mockRoutes`/`seed`/`devBypass`/`staging` или `storageStatePath`, а сгенерированные файлы `qa/.auth/` будут добавлены в `.gitignore`. Реальные токены/БД не используются |
+| `dev-bypass` завершился с кодом `2` | Режим разрешён только для `http(s)://localhost`, `127.0.0.1` или `::1`, при `NODE_ENV != production` и `devOnly: true` в `target.auth.devBypass`. Для внешнего/staging-стенда используйте `staging-seed` или `manual-telegram` |
+| `staging-seed` пишет «blocked without explicit --auth-allow-external» (код `2`) | Seed/reset указывают на внешний/prod-хост. Убедитесь, что стенд изолированный, и передайте `--auth-allow-external` (в мастере подтвердите явно); для локального стенда используйте `localhost`/`127.0.0.1` или относительные `/path` |
+| `qa auth --manual` сразу завершился с кодом `2` в CI/не-TTY | Для неинтерактивного подтверждения добавьте `--confirm-selector <css>`; либо выполните `qa auth --manual` в TTY. Для `qa analyze`/`qa run --auth-mode manual-telegram` в не-TTY можно заранее сохранить `qa/.auth/storage-state.json` |
+| `qa auth --manual` пишет «storageState is empty» или ошибку схемы (код `2`) | Войдите в открытом браузере до подтверждения: в storageState должны появиться cookies или `origins[].localStorage`. Файл сохраняется только после проверки схемы и непустоты; при `SIGINT`/`SIGTERM` не сохраняется |
+| `qa run` пишет `Invalid storageState schema` или `cannot read storageStatePath` (код 2) | Проверьте, что `target.storageStatePath` — относительный путь внутри проекта, файл существует и содержит валидный Playwright storageState (`{"cookies": [...], "origins": [...]}`); пересоздайте его через `qa auth --manual` или `qa analyze --auth-mode storage-state` |
 | `Executable doesn't exist ... playwright` | Установите браузеры: `npx playwright install chromium webkit` |
 | Все кейсы `not_configured` | Опишите состояния `empty/edge/loading/error` через `mockRoutes` или `setStorage` в плане |
 | В отчёте много `blockedExternal` и приложение не работает | Добавьте действительно нужный хост в `target.allowHosts` или замокайте запрос через `mockRoutes` |

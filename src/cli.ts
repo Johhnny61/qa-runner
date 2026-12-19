@@ -8,16 +8,31 @@ import {
   ANALYZE_DEFAULT_CONCURRENCY,
   ANALYZE_DEFAULT_MAX_FIX_ATTEMPTS,
   ANALYZE_DEFAULT_MODEL,
+  AUTH_MANUAL_DEFAULT_TIMEOUT_MS,
+  AUTH_STORAGE_STATE_REL,
   ensureOpencodeAvailable,
   inspectOpencode,
   parseAnalyzeArgs,
+  parseAuthEndpointOption,
+  parseAuthUrlOption,
+  parseSelectorOption,
   runAnalyze,
+  runManualBootstrap,
+  suggestManualAuthUrl,
   type AnalyzeOptions,
   type OpencodeAvailability,
 } from "./analyze.js";
 import { writeJsonSchema } from "./contracts/exportJsonSchema.js";
-import { TestPlanSchema } from "./contracts/schema.js";
-import { DEFAULT_ARTIFACT_ROOT, RunnerConfigError, runPlan, type RunOverrides } from "./engine/runner.js";
+import { TestPlanSchema, isLocalAuthHostname } from "./contracts/schema.js";
+import {
+  DEFAULT_ARTIFACT_ROOT,
+  MANUAL_STORAGE_STATE_REL,
+  RUN_AUTH_MODES,
+  RunnerConfigError,
+  runPlan,
+  type RunAuthMode,
+  type RunOverrides,
+} from "./engine/runner.js";
 import {
   buildPrompt,
   copyToClipboard,
@@ -29,7 +44,6 @@ import {
   initProject,
   loadProjectConfig,
   parsePresetName,
-  QA_CONFIG_PATH,
   QA_TEST_PLAN_PATH,
   resolveRunOverrides,
   saveProjectConfig,
@@ -43,6 +57,7 @@ import {
   runAnalyzeWizard,
   runWizard,
   WizardCancelledError,
+  type WizardAuthSelection,
 } from "./wizard.js";
 
 const EXIT_OK = 0;
@@ -97,10 +112,11 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
 
       Интерактивный мастер (только в TTY):
         qa run --wizard (или -i)  пресет, цель, устройства, ориентация, матрица,
-                                  explore/headed/record-all, сводка перед запуском
+                                  тестовая авторизация (A/B/C), explore/headed/record-all,
+                                  сводка перед запуском
         --no-interactive          не запускать мастер и пост-меню (CI, пайпы, тесты)
-        Голый qa run без qa/config.json запускает мастер сам.
-        В не-TTY или при любых других флагах мастер не запускается.
+        Голый qa run в TTY всегда запускает мастер сам (qa/config.json не обязателен).
+        В не-TTY или при передаче любых явных флагов/аргументов мастер не запускается.
         После прогона в TTY (без --no-interactive) показывается умное меню:
         при падениях — qa report, trace первого падения (если есть trace.zip),
         qa prompt fix --copy, qa analyze для обновления локаторов или выход;
@@ -138,13 +154,36 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
         --headed                    Показывать окна браузера
         --record-all                Сохранять видео и для успешных кейсов
         --update-baselines          Перезаписать эталоны qa/baselines текущими скриншотами
+        --auth-mode <mode>          Стратегия тестовой авторизации: off (не менять план) |
+                                    dev-bypass (A, только localhost/127.0.0.1) |
+                                    staging-seed (B, seed/reset изолированного стенда) |
+                                    manual-telegram (C, ручной вход + storageState) |
+                                    storage-state
+        --auth-seed-url <url>       Seed endpoint для staging-seed (http(s) URL или /path)
+        --auth-reset-url <url>      Reset endpoint для staging-seed (http(s) URL или /path)
+        --auth-allow-external       Явно подтвердить внешний/prod стенд для staging-seed
+        --manual-auth               Алиас --auth-mode manual-telegram: открыть headed-браузер
+        --auth-url <url>            URL для ручного входа (по умолчанию baseUrl плана/конфига)
+        --auth-telegram-selector <css>  CSS-селектор кнопки Telegram (опционально)
+        --auth-confirm-selector <css>   CSS-селектор подтверждения входа (опционально)
+        --auth-timeout-ms <ms>      Таймаут ручного входа в мс (по умолчанию 180000)
 
   qa analyze [опции]
       Автоанализ проекта через headless opencode run с изоляцией контекста:
       3 изолированные задачи в qa/.tmp/ (stack-routes.json, selectors.json,
-      flows.json), а с --auth-mode (auto | mock-session | storage-state) —
-      изолированная задача auth в qa/.tmp/auth.json (auth-guard, ключи storage/
-      cookies, auth-маршруты; без реальной БД и внешних OAuth-запросов).
+      flows.json), а с --auth-mode (off | auto | mock-session | storage-state |
+      dev-bypass | staging-seed | manual-telegram) — изолированная задача auth
+      в qa/.tmp/auth.json (auth-guard, ключи storage/cookies, auth-маршруты;
+      без реальной БД и внешних OAuth-запросов).
+      Три стратегии тестовой авторизации:
+        A dev-bypass     — scaffold qa/.auth/dev-bypass.{json,md}; только DEV и
+                           localhost/127.0.0.1/::1, никогда не попадает в prod-сборку.
+        B staging-seed   — --auth-seed-url/--auth-reset-url для изолированного стенда;
+                           внешний/prod URL блокируется (код 2) без --auth-allow-external.
+        C manual-telegram — headed-bootstrap (qa auth --manual): ручной вход/клик по
+                           кнопке Telegram, подтверждение Enter или селектором,
+                           сохранение qa/.auth/storage-state.json (в .gitignore) и
+                           подстановка target.storageStatePath в план.
       Локальная сборка qa/test-plan.json по qa/schema.json,
       проверка qa validate и точечные исправления по тексту ошибки валидатора.
       Перед запуском проверяет opencode в PATH и ~/.opencode/bin и др.;
@@ -159,8 +198,10 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
         --no-interactive             не запускать мастер (CI, пайпы, тесты)
         Голый qa analyze в TTY запускает мастер сам.
         В не-TTY или при передаче флагов (--model, --concurrency,
-        --max-fix-attempts, --task-timeout-ms, --auth-mode, --dry-run, --keep-tmp)
-        мастер не запускается.
+        --max-fix-attempts, --task-timeout-ms, --auth-mode, --auth-seed-url,
+        --auth-reset-url, --auth-allow-external, --manual-auth, --auth-url,
+        --auth-telegram-selector, --auth-confirm-selector, --auth-timeout-ms,
+        --dry-run, --keep-tmp) мастер не запускается.
         После успешного анализа в TTY можно выполнить qa validate или
         qa run --preset fast.
 
@@ -170,18 +211,50 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
         --task-timeout-ms <ms>      Лимит времени одного opencode run в мс
                                     (0 или не задано — без ограничения)
         --auth-mode <mode>          Тестовая авторизация: off (по умолчанию) |
-                                    auto | mock-session | storage-state.
+                                    auto | mock-session | storage-state |
+                                    dev-bypass (A) | staging-seed (B) |
+                                    manual-telegram (C).
                                     auto ищет auth-guard/маршруты и выбирает mock-session
                                     (mockRoutes + synthetic seed localStorage/sessionStorage/
                                     cookies) или storage-state (Playwright storageState
                                     qa/.auth/storage-state.json с проверкой схемы);
-                                    сгенерированные файлы добавляются в .gitignore.
+                                    dev-bypass — только localhost/127.0.0.1/::1 и DEV,
+                                    scaffold в qa/.auth/dev-bypass.md без правки кода;
+                                    staging-seed — seed/reset изолированного стенда,
+                                    внешний URL требует --auth-allow-external, иначе код 2;
+                                    manual-telegram — headed-вход (Telegram) и сохранение
+                                    qa/.auth/storage-state.json (в .gitignore).
+        --auth-seed-url <url>       Seed endpoint для staging-seed (http(s) URL или /path)
+        --auth-reset-url <url>      Reset endpoint для staging-seed (http(s) URL или /path)
+        --auth-allow-external       Явно подтвердить внешний/prod стенд для staging-seed
+        --manual-auth               Алиас --auth-mode manual-telegram
+        --auth-url <url>            URL для ручного входа (по умолчанию baseUrl плана/конфига)
+        --auth-telegram-selector <css>  CSS-селектор кнопки Telegram (опционально)
+        --auth-confirm-selector <css>   CSS-селектор подтверждения входа (опционально)
+        --auth-timeout-ms <ms>      Таймаут ручного входа в мс (по умолчанию ${AUTH_MANUAL_DEFAULT_TIMEOUT_MS})
         --keep-tmp                  Не удалять qa/.tmp/ после завершения
         --dry-run                   Показать план задач без вызовов opencode и записи файлов
         --install-opencode          Установить opencode, если он не найден (brew или
                                     официальный скрипт), без интерактивного вопроса
         --wizard, -i                Запустить интерактивный мастер (только TTY)
         --no-interactive            Явно запретить мастер и вопросы установки
+
+  qa auth --manual [опции]
+      Ручной bootstrap тестовой сессии (стратегия C manual-telegram):
+      открывает headed-браузер Playwright на baseUrl из плана/--url, опционально
+      нажимает кнопку входа Telegram, ждёт подтверждения в терминале (Enter)
+      или появления CSS-селектора авторизации, затем проверяет и сохраняет
+      Playwright storageState в qa/.auth/storage-state.json (добавляется в
+      .gitignore) и обновляет target.storageStatePath в плане.
+      SIGINT/SIGTERM безопасно закрывают браузер без сохранения (код 2).
+        --manual                     Обязательный флаг: ручной headed-вход
+        --url <url>                  URL входа (по умолчанию baseUrl плана)
+        --plan <path>                План для обновления/URL (по умолчанию qa/test-plan.json)
+        --telegram-selector <css>    CSS-селектор кнопки Telegram (алиас --auth-telegram-selector)
+        --confirm-selector <css>     CSS-селектор подтверждения входа (алиас --auth-confirm-selector)
+        --timeout-ms <ms>            Таймаут ожидания подтверждения (по умолчанию ${AUTH_MANUAL_DEFAULT_TIMEOUT_MS})
+        --no-attach                  Не обновлять план
+        --no-interactive             Не ждать Enter в терминале (нужен --confirm-selector)
 
   qa report [опции]
       Напечатать путь report.html и открыть его в браузере ОС.
@@ -210,6 +283,11 @@ const USAGE = `qa-runner — кросс-платформенный QA в тер�
   qa analyze --no-interactive --auth-mode auto
   qa analyze --no-interactive --auth-mode mock-session
   qa analyze --no-interactive --auth-mode storage-state
+  qa analyze --no-interactive --auth-mode dev-bypass
+  qa analyze --no-interactive --auth-mode staging-seed --auth-seed-url http://127.0.0.1:5173/api/qa/seed --auth-reset-url http://127.0.0.1:5173/api/qa/reset
+  qa analyze --no-interactive --auth-mode manual-telegram --auth-url http://localhost:5173
+  qa auth --manual --url http://localhost:5173
+  qa auth --manual --telegram-selector '[data-testid="telegram-login"]' --confirm-selector '[data-testid="dashboard"]'
   qa analyze --install-opencode
   qa analyze --task-timeout-ms 300000
   qa prompt update
@@ -229,11 +307,13 @@ const RUN_USAGE = `qa run — запуск QA-плана
 
 Интерактивный мастер (только TTY):
   --wizard, -i       Пресет (fast/full/вручную), цель, устройства, ориентация,
-                     матрица, explore/headed/record-all, краткая сводка перед
-                     запуском и опция сохранить дефолты в qa/config.json.
+                     матрица, тестовая авторизация A/B/C (dev-bypass/staging-seed/
+                     manual-telegram), explore/headed/record-all, краткая сводка
+                     перед запуском и опция сохранить дефолты в qa/config.json.
   --no-interactive   Явно запретить мастер и пост-меню (CI, пайпы, тесты).
-  Голый qa run без qa/config.json запускает мастер сам.
-  В не-TTY или при передаче других флагов мастер не запускается.
+  Голый qa run в TTY всегда запускает мастер сам (qa/config.json не обязателен).
+  В не-TTY или при передаче явных флагов запуска (пресет, фильтры, --plan,
+  --url и т.п.) мастер не запускается — прогон идёт напрямую.
 
 Пост-меню после прогона (только в TTY и без --no-interactive):
   При падениях:   qa report, открыть trace первого падения (если есть trace.zip),
@@ -244,11 +324,15 @@ const RUN_USAGE = `qa run — запуск QA-плана
   Если всё PASS:  qa report или выход.
   В не-TTY и с --no-interactive печатаются только обычные подсказки.
 
-Тестовая авторизация из плана:
+Тестовая авторизация из плана и флагов A/B/C:
   qa run применяет target.storageStatePath / target.auth.storageStatePath
   (проверяет JSON-схему Playwright storageState) и target.auth.seed /
   target.auth.mockRoutes (mockRoutes + synthetic seed localStorage,
   sessionStorage, cookies) — без реальной БД и внешних OAuth-запросов.
+  dev-bypass (A): только localhost/127.0.0.1/::1 и DEV; иначе код 2.
+  staging-seed (B): POST seed перед прогоном и reset после; внешний/prod URL
+  блокируется (код 2) без --auth-allow-external или target.auth.staging.allowExternal.
+  manual-telegram (C): требует qa/.auth/storage-state.json (qa auth --manual).
 
 Основные опции:
   --plan <path>              Путь к плану (по умолчанию qa/test-plan.json)
@@ -262,6 +346,14 @@ const RUN_USAGE = `qa run — запуск QA-плана
   --headed                   Показывать окна браузера
   --record-all               Сохранять видео и для успешных кейсов
   --update-baselines         Перезаписать эталоны qa/baselines
+  --auth-mode <mode>         off (не менять план) | dev-bypass | staging-seed |
+                             manual-telegram | storage-state
+  --auth-seed-url <url>      Seed endpoint для staging-seed (http(s) URL или /path)
+  --auth-reset-url <url>     Reset endpoint для staging-seed (http(s) URL или /path)
+  --auth-allow-external      Явно подтвердить внешний/prod стенд для staging-seed
+  --manual-auth              Алиас --auth-mode manual-telegram (headed-вход)
+  --auth-url <url>           URL ручного входа
+  --auth-telegram-selector <css>, --auth-confirm-selector <css>, --auth-timeout-ms <ms>
   --flow, --modules, --disable-modules, --states, --max-* — см. qa --help
 
 Коды выхода: 0 — успех, 1 — есть упавшие тесты, 2 — ошибка конфигурации или аргументов.`;
@@ -274,13 +366,16 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
   qa analyze --no-interactive [опции]
 
 Интерактивный мастер (только TTY):
-  --wizard, -i                Модель, concurrency, max-fix-attempts, тестовая
-                              авторизация (--auth-mode), режим (обычный/dry-run)
-                              и --keep-tmp.
+  --wizard, -i                Модель, concurrency, max-fix-attempts, режим
+                              (обычный/dry-run), тестовая авторизация (--auth-mode:
+                              A dev-bypass / B staging-seed / C manual-telegram,
+                              а также off/auto/mock-session/storage-state) и --keep-tmp.
   --no-interactive            Явно запретить мастер (CI, пайпы, тесты).
   Голый qa analyze в TTY запускает мастер сам.
   В не-TTY или при передаче флагов (--model, --concurrency, --max-fix-attempts,
-  --task-timeout-ms, --auth-mode, --dry-run, --keep-tmp) мастер не запускается.
+  --task-timeout-ms, --auth-mode, --auth-seed-url, --auth-reset-url,
+  --auth-allow-external, --manual-auth, --auth-url, --auth-telegram-selector,
+  --auth-confirm-selector, --auth-timeout-ms, --dry-run, --keep-tmp) мастер не запускается.
   Список моделей берётся из opencode models (таймаут до 5 сек); если он
   недоступен или пуст — используется модель по умолчанию и ручной ввод.
   После успешного анализа в TTY можно сразу выбрать: выйти, qa validate
@@ -303,11 +398,30 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
                                               (localStorage/sessionStorage/cookies)
                                 storage-state Playwright storageState в
                                               qa/.auth/storage-state.json
+                                dev-bypass    A: локальный DEV-обход только для
+                                              localhost/127.0.0.1/::1; scaffold в
+                                              qa/.auth/dev-bypass.{json,md}, код проекта
+                                              не меняется, в prod-сборку не попадает
+                                staging-seed  B: seed/reset изолированного стенда
+                                              (--auth-seed-url/--auth-reset-url);
+                                              внешний/prod URL блокируется (код 2)
+                                              без --auth-allow-external
+                                manual-telegram C: headed-вход Telegram + сохранение
+                                              qa/.auth/storage-state.json (в .gitignore)
+                                              и target.storageStatePath в плане
                               Добавляет изолированную задачу auth в qa/.tmp/auth.json:
                               поиск auth-guard, ключей storage/cookies и auth-маршрутов
                               в коде проекта, без реальной БД и внешних OAuth-запросов.
                               Реальные токены/секреты не используются — только
                               синтетические placeholder-значения qa-mock-*.
+  --auth-seed-url <url>       Seed endpoint для staging-seed (http(s) URL или /path)
+  --auth-reset-url <url>      Reset endpoint для staging-seed (http(s) URL или /path)
+  --auth-allow-external       Явно подтвердить внешний/prod стенд для staging-seed
+  --manual-auth               Алиас --auth-mode manual-telegram
+  --auth-url <url>            URL ручного входа (по умолчанию baseUrl плана/конфига)
+  --auth-telegram-selector <css>  CSS-селектор кнопки Telegram (опционально)
+  --auth-confirm-selector <css>   CSS-селектор подтверждения входа (опционально)
+  --auth-timeout-ms <ms>      Таймаут ручного входа в мс (по умолчанию ${AUTH_MANUAL_DEFAULT_TIMEOUT_MS})
   --keep-tmp                  Не удалять qa/.tmp/ после завершения
   --dry-run                   Показать задачи и пути без вызовов opencode и записи
   --install-opencode          Если opencode не найден — установить через brew
@@ -339,12 +453,41 @@ const ANALYZE_USAGE = `qa analyze — автоанализ проекта чер
 Результат: qa/test-plan.json, проверенный qa validate; при ошибке — не более
 --max-fix-attempts вызовов opencode run только с текстом ошибки валидатора.
 При тестовой авторизации план получает target.mockRoutes/target.auth.seed
-(mock-session) или target.storageStatePath/target.auth.storageStatePath
-(storage-state, с проверкой JSON-схемы); сгенерированные файлы сессии
-кладутся в qa/.auth/ и добавляются в .gitignore.
+(mock-session), target.storageStatePath/target.auth.storageStatePath
+(storage-state/manual-telegram) или target.auth.devBypass/target.auth.staging
+(dev-bypass/staging-seed); сгенерированные файлы сессии кладутся в qa/.auth/
+и добавляются в .gitignore.
 В конце печатается краткий итог и список недостающих data-testid.
 
 Коды выхода: 0 — успех, 1 — ошибка выполнения/opencode, 2 — ошибка аргументов или конфигурации.`;
+
+const AUTH_USAGE = `qa auth — ручной bootstrap тестовой сессии (manual-telegram)
+
+Использование:
+  qa auth --manual [опции]
+
+Открывает headed-браузер Playwright на baseUrl из плана/--url, опционально
+нажимает кнопку входа Telegram, ждёт подтверждения в терминале (Enter) или
+появления CSS-селектора авторизации, проверяет и сохраняет Playwright
+storageState в ${AUTH_STORAGE_STATE_REL} (qa/.auth/ в .gitignore),
+обновляет target.storageStatePath в плане. Пароли/OTP не автоматизируются
+и не логируются. SIGINT/SIGTERM закрывают браузер без сохранения (код 2).
+
+Опции:
+  --manual                     Обязательный флаг ручного headed-входа
+  --url <url>                  URL входа (по умолчанию baseUrl плана/конфига)
+  --plan <path>                План для URL/обновления (по умолчанию qa/test-plan.json)
+  --telegram-selector <css>    CSS-селектор кнопки Telegram (алиас --auth-telegram-selector)
+  --confirm-selector <css>     CSS-селектор подтверждения (алиас --auth-confirm-selector)
+  --timeout-ms <ms>            Таймаут ожидания подтверждения
+                               (по умолчанию ${AUTH_MANUAL_DEFAULT_TIMEOUT_MS})
+  --no-attach                  Не обновлять план
+  --no-interactive             Не ждать Enter в терминале (нужен --confirm-selector)
+  -h, --help                   Показать эту справку
+
+Без --confirm-selector в не-TTY или с --no-interactive возвращает код 2.
+Коды выхода: 0 — сессия сохранена и проверена, 2 — ошибка аргументов/URL/схемы
+или прерывание сигналом.`;
 
 const DOCTOR_USAGE = `qa doctor — проверка окружения для qa analyze
 
@@ -775,6 +918,13 @@ const RUN_VALUE_FLAGS = new Set([
   "--max-depth",
   "--max-actions",
   "--max-time-ms",
+  "--auth-mode",
+  "--auth-seed-url",
+  "--auth-reset-url",
+  "--auth-url",
+  "--auth-telegram-selector",
+  "--auth-confirm-selector",
+  "--auth-timeout-ms",
 ]);
 
 const RUN_BOOLEAN_FLAGS = new Set([
@@ -785,7 +935,16 @@ const RUN_BOOLEAN_FLAGS = new Set([
   "--update-baselines",
   "--explore",
   "--allow-destructive",
+  "--auth-allow-external",
+  "--manual-auth",
 ]);
+
+function parseRunAuthMode(value: string): RunAuthMode {
+  if ((RUN_AUTH_MODES as readonly string[]).includes(value)) return value as RunAuthMode;
+  throw new RunnerConfigError(
+    `Invalid value for --auth-mode: "${value}" (expected ${RUN_AUTH_MODES.join(" | ")})`,
+  );
+}
 
 function parseIntegerFlag(flag: string, value: string, min: number): number {
   if (!/^\d+$/.test(value)) {
@@ -877,6 +1036,10 @@ async function runCommand(args: readonly string[]): Promise<number> {
   let presetName: RunPresetName | undefined;
   let wizardRequested = false;
   let noInteractive = false;
+  let authUrl: string | undefined;
+  let authTelegramSelector: string | undefined;
+  let authConfirmSelector: string | undefined;
+  let authTimeoutMs: number | undefined;
 
   const setValue = (flag: string, value: string): boolean => {
     switch (flag) {
@@ -925,6 +1088,27 @@ async function runCommand(args: readonly string[]): Promise<number> {
       case "--max-time-ms":
         cliOverrides.maxTimeMs = parseIntegerFlag(flag, value, 1);
         return true;
+      case "--auth-mode":
+        cliOverrides.authMode = parseRunAuthMode(value);
+        return true;
+      case "--auth-seed-url":
+        cliOverrides.authSeedUrl = parseAuthEndpointOption(flag, value);
+        return true;
+      case "--auth-reset-url":
+        cliOverrides.authResetUrl = parseAuthEndpointOption(flag, value);
+        return true;
+      case "--auth-url":
+        authUrl = parseAuthUrlOption(flag, value);
+        return true;
+      case "--auth-telegram-selector":
+        authTelegramSelector = parseSelectorOption(flag, value);
+        return true;
+      case "--auth-confirm-selector":
+        authConfirmSelector = parseSelectorOption(flag, value);
+        return true;
+      case "--auth-timeout-ms":
+        authTimeoutMs = parseIntegerFlag(flag, value, 1000);
+        return true;
       default:
         return false;
     }
@@ -959,6 +1143,8 @@ async function runCommand(args: readonly string[]): Promise<number> {
       else if (flag === "--update-baselines") cliOverrides.updateBaselines = true;
       else if (flag === "--explore") cliOverrides.explore = true;
       else if (flag === "--allow-destructive") cliOverrides.allowDestructive = true;
+      else if (flag === "--auth-allow-external") cliOverrides.authAllowExternal = true;
+      else if (flag === "--manual-auth") cliOverrides.authMode = "manual-telegram";
       continue;
     }
     if (!RUN_VALUE_FLAGS.has(flag)) {
@@ -990,10 +1176,13 @@ async function runCommand(args: readonly string[]): Promise<number> {
 
   const cwd = process.cwd();
   let config = await loadProjectConfig(cwd);
-  const configExists = existsSync(resolve(cwd, QA_CONFIG_PATH));
   const defaultPlan = findDefaultPlanPath(cwd);
   const tty = isWizardSupported();
-  const autoWizard = args.length === 0 && !configExists && tty;
+  // Bare `qa run` in a TTY always goes through the wizard; any explicit flag
+  // or positional argument means a direct scripted/non-interactive invocation.
+  const autoWizard = args.length === 0 && tty;
+  let wizardAuth: WizardAuthSelection | undefined;
+  let wizardManualBootstrapDone = false;
 
   if (!noInteractive && (wizardRequested || autoWizard)) {
     if (!tty) {
@@ -1010,6 +1199,10 @@ async function runCommand(args: readonly string[]): Promise<number> {
         config = wizard.config;
         // The wizard already applied the selected preset and any manual changes.
         presetName = undefined;
+        if (wizard.auth !== undefined) {
+          wizardAuth = wizard.auth;
+          wizardManualBootstrapDone = wizard.auth.manualBootstrapDone === true;
+        }
         if (wizard.save) {
           const savedPath = await saveProjectConfig(cwd, wizard.config);
           console.log(`Config saved: ${displayPath(savedPath)}`);
@@ -1025,6 +1218,15 @@ async function runCommand(args: readonly string[]): Promise<number> {
   }
 
   const resolved: MutableOverrides = { ...resolveRunOverrides(cliOverrides, config, presetName) };
+  if (wizardAuth !== undefined) {
+    resolved.authMode = wizardAuth.authMode;
+    if (wizardAuth.authSeedUrl !== undefined) resolved.authSeedUrl = wizardAuth.authSeedUrl;
+    if (wizardAuth.authResetUrl !== undefined) resolved.authResetUrl = wizardAuth.authResetUrl;
+    if (wizardAuth.authAllowExternal === true) resolved.authAllowExternal = true;
+    if (wizardAuth.authStorageStatePath !== undefined) {
+      resolved.authStorageStatePath = wizardAuth.authStorageStatePath;
+    }
+  }
   if (resolved.planPath === undefined) {
     if (defaultPlan) {
       resolved.planPath = defaultPlan;
@@ -1037,6 +1239,32 @@ async function runCommand(args: readonly string[]): Promise<number> {
     } else {
       printRunStartHint();
       return EXIT_CONFIG;
+    }
+  }
+
+  if (resolved.authMode === "manual-telegram" && !wizardManualBootstrapDone) {
+    const manualUrl =
+      authUrl ??
+      resolved.url ??
+      resolved.baseUrl ??
+      config?.baseUrl ??
+      suggestManualAuthUrl(cwd, resolved.planPath);
+    const interactiveAllowed = tty && !noInteractive;
+    const stateFile = resolve(cwd, MANUAL_STORAGE_STATE_REL);
+    // In CI/non-TTY without an explicit selector, reuse an already saved session
+    // instead of requiring the browser; the runner still validates its schema.
+    const reuseSavedState =
+      !interactiveAllowed && authConfirmSelector === undefined && existsSync(stateFile);
+    if (!reuseSavedState) {
+      await runManualBootstrap({
+        cwd,
+        ...(manualUrl !== undefined ? { url: manualUrl } : {}),
+        ...(resolved.planPath !== undefined ? { planPath: resolved.planPath } : {}),
+        ...(authTelegramSelector !== undefined ? { telegramSelector: authTelegramSelector } : {}),
+        ...(authConfirmSelector !== undefined ? { confirmSelector: authConfirmSelector } : {}),
+        ...(authTimeoutMs !== undefined ? { timeoutMs: authTimeoutMs } : {}),
+        ...(noInteractive ? { noInteractive: true } : {}),
+      });
     }
   }
 
@@ -1222,16 +1450,61 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
   }
 
   let options: AnalyzeOptions = { ...parsed.options };
+  if (options.authMode === "staging-seed") {
+    if (options.authSeedUrl === undefined || options.authResetUrl === undefined) {
+      console.error(
+        `Config error: --auth-mode staging-seed требует --auth-seed-url и --auth-reset-url (http(s) URL или /path)\n${ANALYZE_USAGE}`,
+      );
+      return EXIT_CONFIG;
+    }
+    if (options.authAllowExternal !== true) {
+      for (const [label, endpoint] of [
+        ["--auth-seed-url", options.authSeedUrl],
+        ["--auth-reset-url", options.authResetUrl],
+      ] as const) {
+        if (endpoint.startsWith("/") && !endpoint.startsWith("//")) continue;
+        let host: string;
+        try {
+          host = new URL(endpoint).hostname;
+        } catch {
+          console.error(`Config error: ${label}: "${endpoint}" не является http(s) URL или /path\n${ANALYZE_USAGE}`);
+          return EXIT_CONFIG;
+        }
+        if (!isLocalAuthHostname(host)) {
+          console.error(
+            `Config error: staging-seed ${label} указывает на внешний/prod хост "${host}". ` +
+              "Отправка seed/reset заблокирована без явного флага --auth-allow-external (код 2).",
+          );
+          return EXIT_CONFIG;
+        }
+      }
+    }
+  }
+  if (options.authMode === "dev-bypass" && process.env.NODE_ENV === "production") {
+    console.error(
+      "Config error: dev-bypass запрещён при NODE_ENV=production (локальный обход не должен попадать в production-сборку).",
+    );
+    return EXIT_CONFIG;
+  }
+  const cwd = process.cwd();
+  let defaultAuthUrl: string | undefined = options.authUrl ?? suggestManualAuthUrl(cwd);
+  if (defaultAuthUrl === undefined) {
+    const projectConfig = await loadProjectConfig(cwd);
+    if (projectConfig?.baseUrl && projectConfig.baseUrl.trim().length > 0) {
+      defaultAuthUrl = projectConfig.baseUrl.trim();
+    }
+  }
+  let manualBootstrapDone = false;
   const tty = isWizardSupported();
   let opencodeStatus: OpencodeAvailability;
   if (options.dryRun === true) {
     opencodeStatus = await inspectOpencode({
-      cwd: process.cwd(),
+      cwd,
       ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
     });
   } else {
     opencodeStatus = await ensureOpencodeAvailable({
-      cwd: process.cwd(),
+      cwd,
       ...(options.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
       installOpencode: options.installOpencode === true,
       noInteractive: parsed.noInteractive,
@@ -1251,10 +1524,13 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
     } else {
       try {
         const wizard = await runAnalyzeWizard({
-          cwd: process.cwd(),
+          cwd,
           defaults: options,
+          ...(defaultAuthUrl !== undefined ? { defaultAuthUrl } : {}),
         });
-        options = { ...options, ...wizard };
+        const { manualAuthDone, ...wizardOptions } = wizard;
+        options = { ...options, ...wizardOptions };
+        manualBootstrapDone = manualAuthDone === true;
       } catch (error) {
         if (error instanceof WizardCancelledError) {
           console.error("Мастер отменён. Настройки не изменены.");
@@ -1265,9 +1541,42 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
     }
   }
 
+  // Non-wizard manual-telegram: perform the same headed bootstrap before analysis
+  // (or reuse an already validated qa/.auth/storage-state.json in CI/non-TTY).
+  if (options.authMode === "manual-telegram" && options.dryRun !== true && !manualBootstrapDone) {
+    const stateFile = resolve(cwd, AUTH_STORAGE_STATE_REL);
+    const stateExists = existsSync(stateFile);
+    const manualUrl = options.authUrl ?? defaultAuthUrl;
+    const interactiveAllowed = tty && !parsed.noInteractive;
+    const selectorAllowed = options.authConfirmSelector !== undefined;
+    if (manualUrl !== undefined && (interactiveAllowed || selectorAllowed)) {
+      await runManualBootstrap({
+        cwd,
+        url: manualUrl,
+        ...(options.authTelegramSelector !== undefined
+          ? { telegramSelector: options.authTelegramSelector }
+          : {}),
+        ...(options.authConfirmSelector !== undefined
+          ? { confirmSelector: options.authConfirmSelector }
+          : {}),
+        ...(options.authTimeoutMs !== undefined ? { timeoutMs: options.authTimeoutMs } : {}),
+        ...(!interactiveAllowed ? { noInteractive: true } : {}),
+      });
+    } else if (!stateExists) {
+      if (manualUrl === undefined) {
+        throw new RunnerConfigError(
+          'Manual auth требует URL: укажите --auth-url <url> или создайте план с target.baseUrl, либо заранее выполните "qa auth --manual".',
+        );
+      }
+      throw new RunnerConfigError(
+        "Manual auth в не-TTY/--no-interactive требует --auth-confirm-selector <css> или заранее сохранённого qa/.auth/storage-state.json (qa auth --manual).",
+      );
+    }
+  }
+
   const result = await runAnalyze({
     ...options,
-    cwd: process.cwd(),
+    cwd,
   });
 
   if (result.dryRun) {
@@ -1346,6 +1655,108 @@ async function analyzeCommand(args: readonly string[]): Promise<number> {
   return EXIT_OK;
 }
 
+async function authCommand(args: readonly string[]): Promise<number> {
+  let manual = false;
+  let url: string | undefined;
+  let planPath: string | undefined;
+  let telegramSelector: string | undefined;
+  let confirmSelector: string | undefined;
+  let timeoutMs: number | undefined;
+  let attach = true;
+  let noInteractive = false;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "-h" || arg === "--help") {
+      console.log(AUTH_USAGE);
+      return EXIT_OK;
+    }
+    if (arg === "--manual") {
+      manual = true;
+      continue;
+    }
+    if (arg === "--no-attach") {
+      attach = false;
+      continue;
+    }
+    if (arg === "--no-interactive") {
+      noInteractive = true;
+      continue;
+    }
+    if (!arg.startsWith("--")) {
+      console.error(`Unexpected argument for qa auth: ${arg}\n${AUTH_USAGE}`);
+      return EXIT_CONFIG;
+    }
+    const equals = arg.indexOf("=");
+    const flag = equals >= 0 ? arg.slice(0, equals) : arg;
+    const inlineValue = equals >= 0 ? arg.slice(equals + 1) : undefined;
+    const valueFlags = new Set([
+      "--url",
+      "--plan",
+      "--telegram-selector",
+      "--auth-telegram-selector",
+      "--confirm-selector",
+      "--auth-confirm-selector",
+      "--timeout-ms",
+      "--auth-timeout-ms",
+    ]);
+    if (!valueFlags.has(flag)) {
+      console.error(`Unknown option for qa auth: ${arg}\n${AUTH_USAGE}`);
+      return EXIT_CONFIG;
+    }
+    let value = inlineValue;
+    if (value === undefined) {
+      index += 1;
+      value = args[index];
+    }
+    if (value === undefined || value.length === 0) {
+      console.error(`Option ${flag} requires a value\n${AUTH_USAGE}`);
+      return EXIT_CONFIG;
+    }
+    if (flag === "--url") {
+      url = parseAuthUrlOption(flag, value);
+    } else if (flag === "--plan") {
+      planPath = value;
+    } else if (flag === "--telegram-selector" || flag === "--auth-telegram-selector") {
+      telegramSelector = parseSelectorOption(flag, value);
+    } else if (flag === "--confirm-selector" || flag === "--auth-confirm-selector") {
+      confirmSelector = parseSelectorOption(flag, value);
+    } else {
+      if (!/^\d+$/.test(value)) {
+        console.error(`Invalid value for ${flag}: "${value}" (expected integer >= 1000)`);
+        return EXIT_CONFIG;
+      }
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < 1000) {
+        console.error(`Invalid value for ${flag}: "${value}" (expected integer >= 1000)`);
+        return EXIT_CONFIG;
+      }
+      timeoutMs = parsed;
+    }
+  }
+
+  if (!manual) {
+    console.error(`Config error: qa auth поддерживает только --manual\n${AUTH_USAGE}`);
+    return EXIT_CONFIG;
+  }
+
+  const result = await runManualBootstrap({
+    cwd: process.cwd(),
+    ...(url !== undefined ? { url } : {}),
+    ...(planPath !== undefined ? { planPath } : {}),
+    ...(telegramSelector !== undefined ? { telegramSelector } : {}),
+    ...(confirmSelector !== undefined ? { confirmSelector } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    attach,
+    ...(noInteractive ? { noInteractive: true } : {}),
+  });
+  console.log(
+    `qa auth: OK — ${result.storageStateRel} (cookies=${result.cookies}, localStorage=${result.origins})` +
+      (result.planUpdated !== undefined ? `, план обновлён: ${result.planUpdated}` : ""),
+  );
+  return EXIT_OK;
+}
+
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const [command, ...args] = argv;
   try {
@@ -1364,6 +1775,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         return await runCommand(args);
       case "analyze":
         return await analyzeCommand(args);
+      case "auth":
+        return await authCommand(args);
       case "report":
         return await reportCommand(args);
       case "-h":
